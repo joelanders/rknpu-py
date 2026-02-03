@@ -33,7 +33,7 @@ from .compute import (
 from .layout import weight_index_fp16
 from .regcmd import (
     REGCMD_COUNT, gen_matmul_fp16, pad_m,
-    NPU_MAX_N_PER_SUBMIT,
+    NPU_MAX_N_PER_SUBMIT, patch_pc_chain,
 )
 
 
@@ -160,6 +160,12 @@ class NPURunner(Runner):
                 "output_elem_offset": output_byte_offset // 4,
             })
             output_byte_offset += Mp * N_this_aligned * 4
+
+        # Patch PC chain links between consecutive regcmd blobs.
+        for i in range(n_segs - 1):
+            ops_i = all_regcmd[i * REGCMD_COUNT : (i + 1) * REGCMD_COUNT]
+            next_addr = ctx.regcmd_buf.dma_addr + (i + 1) * REGCMD_BYTES
+            patch_pc_chain(ops_i, next_addr)
 
         self._all_regcmd_bytes = all_regcmd.tobytes()
         self._total_output_elems = output_byte_offset // 4

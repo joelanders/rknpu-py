@@ -3,7 +3,11 @@
 """Smoke test for RKNPU Python driver: FP32 matmul."""
 import numpy as np
 from rknpu import Device
-from rknpu.compute import matmul_f32, linear_f32, elementwise_add_f32, prepare_weights_fp16
+from rknpu.compute import (
+    matmul_f32, linear_f32, linear_npu_f32, elementwise_add_f32,
+    elementwise_mul_f32, elementwise_add_vec_f32, elementwise_mul_vec_f32,
+    prepare_weights_fp16,
+)
 
 
 def test_matmul(M, K, N):
@@ -105,6 +109,101 @@ def test_elementwise_add(H, C):
     print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
 
     ok = max_err < 0.01
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_elementwise_mul(H, C):
+    print(f"ew_mul  H={H}, C={C} ... ", end="", flush=True)
+
+    A = np.random.randn(H, C).astype(np.float32) * 0.5
+    B = np.random.randn(H, C).astype(np.float32) * 0.5
+
+    with Device() as dev:
+        C_npu = elementwise_mul_f32(dev, A, B)
+
+    # CPU reference at FP16 precision
+    A16 = A.astype(np.float16).astype(np.float32)
+    B16 = B.astype(np.float16).astype(np.float32)
+    C_ref = (A16 * B16).astype(np.float16).astype(np.float32)
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.01
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_ew_add_vec(M, N):
+    print(f"ew_add_vec  M={M}, N={N} ... ", end="", flush=True)
+
+    A = np.random.randn(M, N).astype(np.float32) * 0.5
+    b = np.random.randn(N).astype(np.float32) * 0.5
+
+    with Device() as dev:
+        C_npu = elementwise_add_vec_f32(dev, A, b)
+
+    # CPU reference at FP16 precision
+    A16 = A.astype(np.float16)
+    b16 = b.astype(np.float16)
+    C_ref = (A16 + b16).astype(np.float32)
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.01
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_ew_mul_vec(M, N):
+    print(f"ew_mul_vec  M={M}, N={N} ... ", end="", flush=True)
+
+    A = np.random.randn(M, N).astype(np.float32) * 0.5
+    b = np.random.randn(N).astype(np.float32) * 0.5
+
+    with Device() as dev:
+        C_npu = elementwise_mul_vec_f32(dev, A, b)
+
+    # CPU reference at FP16 precision
+    A16 = A.astype(np.float16)
+    b16 = b.astype(np.float16)
+    C_ref = (A16 * b16).astype(np.float32)
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.01
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_linear_npu(M, K, N):
+    print(f"linear_npu  M={M}, K={K}, N={N} ... ", end="", flush=True)
+
+    with Device() as dev:
+        W = np.random.randn(K, N).astype(np.float32) * 0.1
+        A = np.random.randn(M, K).astype(np.float32) * 0.1
+        bias = np.random.randn(N).astype(np.float32) * 0.1
+
+        wbuf = prepare_weights_fp16(dev, W, K, N)
+        C_npu = linear_npu_f32(dev, A, wbuf, bias, N)
+        dev.free(wbuf)
+
+    # CPU reference at FP16 precision
+    A16 = A.astype(np.float16).astype(np.float32)
+    W16 = W.astype(np.float16).astype(np.float32)
+    C_ref = A16 @ W16 + bias
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.1
     print("PASS" if ok else "FAIL")
     return ok
 
@@ -265,6 +364,127 @@ def sweep_ew_add():
             C_ref = (A16 + B16).astype(np.float16).astype(np.float32)
             max_err = np.max(np.abs(C_npu - C_ref))
             passed = max_err < 0.01
+            print(f"max_err={max_err:.6f}  {'PASS' if passed else 'FAIL'}")
+            ok &= passed
+    return ok
+
+
+def sweep_ew_mul():
+    """Sweep ~15 elementwise mul shapes."""
+    print("\n=== Elementwise mul shape sweep ===")
+    shapes = [
+        (8, 1), (8, 8),
+        (16, 32), (64, 16), (128, 64), (512, 128), (1024, 64),
+        (8, 3), (8, 7), (16, 33),
+        (256, 256), (512, 64), (2048, 32),
+        (8, 16), (16, 8),
+    ]
+    ok = True
+    with Device() as dev:
+        for H, C in shapes:
+            print(f"  ew_mul H={H:>4}, C={C:>4} ... ", end="", flush=True)
+            A = np.random.randn(H, C).astype(np.float32) * 0.5
+            B = np.random.randn(H, C).astype(np.float32) * 0.5
+            C_npu = elementwise_mul_f32(dev, A, B)
+            A16 = A.astype(np.float16).astype(np.float32)
+            B16 = B.astype(np.float16).astype(np.float32)
+            C_ref = (A16 * B16).astype(np.float16).astype(np.float32)
+            max_err = np.max(np.abs(C_npu - C_ref))
+            passed = max_err < 0.01
+            print(f"max_err={max_err:.6f}  {'PASS' if passed else 'FAIL'}")
+            ok &= passed
+    return ok
+
+
+def sweep_ew_add_vec():
+    """Sweep broadcast elementwise add shapes."""
+    print("\n=== Elementwise add_vec shape sweep ===")
+    shapes = [
+        # Small
+        (1, 16), (1, 32), (4, 16), (4, 32),
+        # Medium
+        (8, 64), (16, 128), (32, 256), (64, 768),
+        # Non-power-of-2 N
+        (4, 3), (8, 7), (16, 33),
+        # Larger (SmolVLM-relevant shapes)
+        (128, 768), (256, 768), (1024, 768),
+        # Large N
+        (4, 3072),
+    ]
+    ok = True
+    with Device() as dev:
+        for M, N in shapes:
+            print(f"  ew_add_vec M={M:>4}, N={N:>4} ... ", end="", flush=True)
+            A = np.random.randn(M, N).astype(np.float32) * 0.5
+            b = np.random.randn(N).astype(np.float32) * 0.5
+            C_npu = elementwise_add_vec_f32(dev, A, b)
+            A16 = A.astype(np.float16)
+            b16 = b.astype(np.float16)
+            C_ref = (A16 + b16).astype(np.float32)
+            max_err = np.max(np.abs(C_npu - C_ref))
+            passed = max_err < 0.01
+            print(f"max_err={max_err:.6f}  {'PASS' if passed else 'FAIL'}")
+            ok &= passed
+    return ok
+
+
+def sweep_ew_mul_vec():
+    """Sweep broadcast elementwise mul shapes."""
+    print("\n=== Elementwise mul_vec shape sweep ===")
+    shapes = [
+        (1, 16), (1, 32), (4, 16), (4, 32),
+        (8, 64), (16, 128), (32, 256), (64, 768),
+        (4, 3), (8, 7), (16, 33),
+        (128, 768), (256, 768), (1024, 768),
+        (4, 3072),
+    ]
+    ok = True
+    with Device() as dev:
+        for M, N in shapes:
+            print(f"  ew_mul_vec M={M:>4}, N={N:>4} ... ", end="", flush=True)
+            A = np.random.randn(M, N).astype(np.float32) * 0.5
+            b = np.random.randn(N).astype(np.float32) * 0.5
+            C_npu = elementwise_mul_vec_f32(dev, A, b)
+            A16 = A.astype(np.float16)
+            b16 = b.astype(np.float16)
+            C_ref = (A16 * b16).astype(np.float32)
+            max_err = np.max(np.abs(C_npu - C_ref))
+            passed = max_err < 0.01
+            print(f"max_err={max_err:.6f}  {'PASS' if passed else 'FAIL'}")
+            ok &= passed
+    return ok
+
+
+def sweep_linear_npu():
+    """Sweep linear_npu shapes including SmolVLM-relevant dimensions."""
+    print("\n=== Linear NPU shape sweep ===")
+    shapes = [
+        # Small
+        (1, 32, 16), (4, 64, 32), (16, 128, 64),
+        # Medium
+        (32, 256, 128), (64, 512, 256),
+        # SmolVLM-relevant
+        (128, 768, 768), (256, 768, 3072), (256, 3072, 768),
+        (1024, 768, 768), (1024, 768, 3072), (1024, 3072, 768),
+        # N > 8192: forces n_tiles > 1, exercises chained EW submit
+        (4, 64, 11008),
+    ]
+    ok = True
+    with Device() as dev:
+        for M, K, N in shapes:
+            print(f"  linear_npu M={M:>4}, K={K:>4}, N={N:>4} ... ",
+                  end="", flush=True)
+            W = np.random.randn(K, N).astype(np.float32) * 0.1
+            A = np.random.randn(M, K).astype(np.float32) * 0.1
+            bias = np.random.randn(N).astype(np.float32) * 0.1
+            wbuf = prepare_weights_fp16(dev, W, K, N)
+            C_npu = linear_npu_f32(dev, A, wbuf, bias, N)
+            dev.free(wbuf)
+            A16 = A.astype(np.float16).astype(np.float32)
+            W16 = W.astype(np.float16).astype(np.float32)
+            C_ref = A16 @ W16 + bias
+            max_err = np.max(np.abs(C_npu - C_ref))
+            passed = max_err < 0.1
             print(f"max_err={max_err:.6f}  {'PASS' if passed else 'FAIL'}")
             ok &= passed
     return ok
@@ -495,6 +715,22 @@ if __name__ == "__main__":
     for H, C in [(256, 768), (128, 64), (32, 32)]:
         all_ok &= test_elementwise_add(H, C)
 
+    # Elementwise mul tests
+    for H, C in [(256, 768), (128, 64), (32, 32)]:
+        all_ok &= test_elementwise_mul(H, C)
+
+    # Broadcast elementwise add_vec tests
+    for M, N in [(4, 32), (16, 768), (64, 128)]:
+        all_ok &= test_ew_add_vec(M, N)
+
+    # Broadcast elementwise mul_vec tests
+    for M, N in [(4, 32), (16, 768), (64, 128)]:
+        all_ok &= test_ew_mul_vec(M, N)
+
+    # Linear NPU tests (matmul + bias on NPU, chained submit)
+    for M, K, N in [(4, 64, 32), (16, 128, 64)]:
+        all_ok &= test_linear_npu(M, K, N)
+
     all_ok &= test_pool()
     all_ok &= test_conv2d()
 
@@ -504,6 +740,10 @@ if __name__ == "__main__":
     # --- Extended shape sweeps ---
     all_ok &= sweep_matmul()
     all_ok &= sweep_ew_add()
+    all_ok &= sweep_ew_mul()
+    all_ok &= sweep_ew_add_vec()
+    all_ok &= sweep_ew_mul_vec()
+    all_ok &= sweep_linear_npu()
     all_ok &= sweep_conv2d()
     all_ok &= sweep_pool()
 

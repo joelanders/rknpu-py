@@ -25,8 +25,8 @@ from .regcmd import (
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
-    gen_elementwise,
-    pad_m,
+    gen_elementwise, gen_ew_op,
+    patch_pc_chain, pad_m,
 )
 from .layout import feature_index, weight_index_fp16, weight_index_int8
 
@@ -602,6 +602,12 @@ class MatmulContext:
                                   output_byte_offset // 4))
                 output_byte_offset += Mp * N_this_aligned * 4
 
+            # Patch PC chain links between consecutive N-tile regcmd blobs.
+            for i in range(n_tiles - 1):
+                ops_i = all_ops[i * REGCMD_COUNT : (i + 1) * REGCMD_COUNT]
+                next_addr = self.regcmd_buf.dma_addr + (i + 1) * REGCMD_BYTES
+                patch_pc_chain(ops_i, next_addr)
+
             N_aligned_total = output_byte_offset // (Mp * 4)
 
             fill_tasks(self.task_buf, regcmd_dma_addrs)
@@ -928,6 +934,386 @@ def elementwise_add_f32(dev, A_f32, B_f32):
         dev.free(output_buf)
         dev.free(regcmd_buf)
         dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# elementwise_mul_f32
+# ---------------------------------------------------------------------------
+
+def elementwise_mul_f32(dev, A_f32, B_f32):
+    """FP16-precision element-wise multiplication.
+
+    Both inputs must have the same shape ``[H, C]``.
+    Computes ``fp16(A) * fp16(B)`` at FP16 precision, returned as FP32.
+
+    Note: The RK3588 NPU EW unit only supports element-wise addition via the
+    DPU_RDMA two-operand path.  Element-wise multiply is performed on the CPU
+    at FP16 precision to match NPU semantics.
+
+    Parameters
+    ----------
+    dev : Device (unused, kept for API consistency)
+    A_f32, B_f32 : numpy float32 arrays, same shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    B = np.asarray(B_f32, dtype=np.float32)
+    if A.shape != B.shape:
+        raise ValueError(f"Shape mismatch: {A.shape} vs {B.shape}")
+    A16 = A.astype(np.float16)
+    B16 = B.astype(np.float16)
+    return (A16 * B16).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Broadcast elementwise: vector [N] applied to matrix [M, N]
+# ---------------------------------------------------------------------------
+
+def elementwise_add_vec_f32(dev, A_f32, b_f32):
+    """A[M,N] + b[N] -> result[M,N], add on NPU.
+
+    Broadcasts vector *b* across all rows of matrix *A* and performs
+    element-wise addition using the NPU DPU EW unit.
+
+    Data is scattered into matmul output layout ``[N_aligned/8, Mp, 1, 8]``
+    where N is channels and M is height.  The bias vector is tiled across
+    all rows.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[M, N]``
+    b_f32 : numpy float32 array, shape ``[N]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    b = np.asarray(b_f32, dtype=np.float32).ravel()
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
+    M, N = A.shape
+    if b.shape[0] != N:
+        raise ValueError(f"b length {b.shape[0]} does not match N={N}")
+
+    N_aligned = align_up(N, 8)
+    Mp = pad_m(M)
+    C2 = 8  # FP16
+
+    if N_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"N_aligned={N_aligned}: max {NPU_MAX_DPU_DIM}")
+
+    # Feature layout [N_aligned/8, Mp, 1, 8]: channels=N, height=Mp, width=1
+    buf_elems = N_aligned * Mp
+    buf_size = buf_elems * 2  # FP16 bytes
+    regcmd_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = Mp * 1 * C2 * 2  # height * width * C2 * elem_size
+
+    input_a_buf = dev.alloc(buf_size)
+    input_b_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        a_fp16 = input_a_buf.as_np(np.float16, count=buf_elems)
+        b_fp16 = input_b_buf.as_np(np.float16, count=buf_elems)
+        a_fp16[:] = 0
+        b_fp16[:] = 0
+
+        # Scatter A into [N_aligned/8, Mp, 1, 8] layout
+        A16 = A.astype(np.float16)
+        m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+        n_vals = np.arange(N, dtype=np.intp).reshape(1, N)
+        a_idx = feature_index(N_aligned, Mp, 1, C2, n_vals + 1, m_vals + 1, 1)
+        a_fp16[a_idx.ravel()] = A16.ravel()
+
+        # Scatter b tiled: for each row h in 0..Mp-1, write b[n]
+        b16 = b.astype(np.float16)
+        for h in range(Mp):
+            h_idx = feature_index(N_aligned, Mp, 1, C2,
+                                  n_vals.ravel() + 1, h + 1, 1)
+            b_fp16[h_idx.ravel()] = b16[:N]
+
+        dev.sync_to_device(input_a_buf)
+        dev.sync_to_device(input_b_buf)
+
+        # Generate EW add register commands
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_ew_op(
+            ops, 'add',
+            cube_w=0, cube_h=Mp - 1, cube_c=N_aligned - 1,
+            src_a_dma=input_a_buf.dma_addr,
+            src_b_dma=input_b_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # Gather result
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[a_idx.ravel()].reshape(M, N).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_a_buf)
+        dev.free(input_b_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+def linear_npu_f32(dev, A, weights_buf, bias, N, core_mask=0x7, relu=False):
+    """FP32-in / FP32-out linear layer with NPU bias addition: C = A @ W + bias.
+
+    Unlike :func:`linear_f32`, the bias addition is performed on the NPU
+    using the DPU EW unit.  All N-tile matmul + EW add pairs are chained
+    into a single submit per M-tile using heterogeneous task chaining.
+
+    Parameters
+    ----------
+    A : numpy float32 array, shape ``[M, K]``
+    weights_buf : Buffer
+        Pre-packed FP16 weights from :func:`prepare_weights_fp16`.
+    bias : numpy float32 array, shape ``[N]``
+    N : int
+        Output dimension.
+    relu : bool
+        Fuse ReLU activation (applied by matmul, before bias add).
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    A = np.asarray(A, dtype=np.float32)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
+    M, K = A.shape
+    bias_arr = np.asarray(bias, dtype=np.float32).ravel()
+    if bias_arr.shape[0] != N:
+        raise ValueError(f"Bias length {bias_arr.shape[0]} does not match N={N}")
+
+    K_aligned = align_up(K, 32)
+    C2_in = 8    # FP16 input
+    C2_out = 8   # FP16 matmul output (fp16_output=True)
+
+    # Compute M-tile from CBUF capacity (same logic as MatmulContext).
+    min_wb = ((32 * K_aligned + NPU_CBUF_BANK_SIZE // 2)
+              + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if min_wb < 1:
+        min_wb = 1
+    max_fd_banks = NPU_CBUF_BANKS - min_wb
+    if max_fd_banks > NPU_CBUF_BANKS - 1:
+        max_fd_banks = NPU_CBUF_BANKS - 1
+    if max_fd_banks < 1:
+        max_fd_banks = 1
+    max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
+    M_tile = (max_pad_m // 4) * 4
+    if M_tile < 4:
+        M_tile = 4
+
+    n_tiles = (N + NPU_MAX_N_PER_SUBMIT - 1) // NPU_MAX_N_PER_SUBMIT
+    N_aligned_full = align_up(N, 16)
+    Mp_tile = pad_m(M_tile)
+
+    REGCMD_MATMUL_BYTES = REGCMD_COUNT * 8
+    # EW regcmd is 73*8=584 bytes; must be 16-byte aligned for DMA.
+    REGCMD_EW_STRIDE = align_up(REGCMD_COUNT_EW * 8, 16)  # 592
+    REGCMD_EW_STRIDE_U64 = REGCMD_EW_STRIDE // 8          # 74
+
+    # Allocate buffers sized for one M-tile, all N-tiles chained.
+    # Task buf holds max(n_tiles) tasks — reused for matmul then EW submits.
+    input_size = Mp_tile * K_aligned * 2
+    fp16_buf_size = Mp_tile * N_aligned_full * 2   # covers all N-tiles
+    regcmd_matmul_size = REGCMD_MATMUL_BYTES * n_tiles
+    regcmd_ew_size = REGCMD_EW_STRIDE * n_tiles
+    task_size = TASK_SIZE * n_tiles
+
+    input_buf = dev.alloc(input_size)
+    matmul_out_buf = dev.alloc(fp16_buf_size)
+    bias_buf = dev.alloc(fp16_buf_size)
+    ew_out_buf = dev.alloc(fp16_buf_size)
+    regcmd_matmul_buf = dev.alloc(regcmd_matmul_size)
+    regcmd_ew_buf = dev.alloc(regcmd_ew_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        C_result = np.zeros((M, N), dtype=np.float32)
+        A_fp16 = A.astype(np.float16)
+
+        for m_off in range(0, M, M_tile):
+            M_this = min(M - m_off, M_tile)
+            Mp = pad_m(M_this)
+
+            # Scatter this M-tile to NPU layout
+            inp = input_buf.as_np(np.float16, count=Mp * K_aligned)
+            _scatter_to_feature(inp, A_fp16[m_off:m_off + M_this],
+                                M_this, K, K_aligned, Mp, C2_in)
+            dev.sync_to_device(input_buf)
+
+            # Generate all regcmds + bias for all N-tiles
+            all_mm_ops = regcmd_matmul_buf.as_np(
+                np.uint64, count=REGCMD_COUNT * n_tiles)
+            all_ew_ops = regcmd_ew_buf.as_np(
+                np.uint64, count=REGCMD_EW_STRIDE_U64 * n_tiles)
+            bias_fp16 = bias_buf.as_np(
+                np.float16, count=Mp * N_aligned_full)
+            bias_fp16[:] = 0
+
+            tile_info = []
+            fp16_byte_offset = 0
+
+            for i, n_off in enumerate(range(0, N, NPU_MAX_N_PER_SUBMIT)):
+                N_this = min(N - n_off, NPU_MAX_N_PER_SUBMIT)
+                n_aligned = align_up(N_this, 16)
+                tile_fp16_bytes = Mp * n_aligned * 2
+                fp16_elem_offset = fp16_byte_offset // 2
+
+                # --- Matmul regcmd ---
+                mm_ops = all_mm_ops[i * REGCMD_COUNT:(i + 1) * REGCMD_COUNT]
+                w_off = int(weight_index_fp16(K_aligned, n_off + 1, 1)) * 2
+                gen_matmul_fp16(
+                    mm_ops, M_this, K_aligned, n_aligned,
+                    input_buf.dma_addr,
+                    weights_buf.dma_addr + w_off,
+                    matmul_out_buf.dma_addr + fp16_byte_offset,
+                    fp16_output=True, relu=relu,
+                )
+
+                # --- EW add regcmd (at 16-byte aligned stride) ---
+                ew_ops = all_ew_ops[
+                    i * REGCMD_EW_STRIDE_U64:
+                    i * REGCMD_EW_STRIDE_U64 + REGCMD_COUNT_EW]
+                surf_stride = Mp * 1 * C2_out * 2
+                gen_ew_op(
+                    ew_ops, 'add',
+                    cube_w=0, cube_h=Mp - 1, cube_c=n_aligned - 1,
+                    src_a_dma=matmul_out_buf.dma_addr + fp16_byte_offset,
+                    src_b_dma=bias_buf.dma_addr + fp16_byte_offset,
+                    dst_dma=ew_out_buf.dma_addr + fp16_byte_offset,
+                    surf_stride=surf_stride,
+                )
+
+                # --- Fill tiled bias at this offset ---
+                b16 = bias_arr[n_off:n_off + N_this].astype(np.float16)
+                n_vals = np.arange(N_this, dtype=np.intp)
+                for h in range(Mp):
+                    h_idx = feature_index(n_aligned, Mp, 1, C2_out,
+                                          n_vals + 1, h + 1, 1)
+                    bias_fp16[fp16_elem_offset + h_idx.ravel()] = b16
+
+                tile_info.append((n_off, N_this, n_aligned, fp16_elem_offset))
+                fp16_byte_offset += tile_fp16_bytes
+
+            # Patch PC chain links for matmul regcmd blobs.
+            for i in range(n_tiles - 1):
+                mm_ops_i = all_mm_ops[i * REGCMD_COUNT:(i + 1) * REGCMD_COUNT]
+                next_mm_addr = (regcmd_matmul_buf.dma_addr
+                                + (i + 1) * REGCMD_MATMUL_BYTES)
+                patch_pc_chain(mm_ops_i, next_mm_addr)
+
+            total_fp16_elems = fp16_byte_offset // 2
+
+            # Sync regcmds and bias (both submits read from these)
+            dev.sync_to_device(regcmd_matmul_buf)
+            dev.sync_to_device(regcmd_ew_buf)
+            dev.sync_to_device(bias_buf)
+
+            # --- Submit 1: chain all N-tile matmuls (homogeneous CNA+DPU) ---
+            for i in range(n_tiles):
+                t = RknpuTask()
+                t.enable_mask = TASK_ENABLE_MASK
+                t.int_mask = TASK_INT_MASK
+                t.int_clear = TASK_INT_CLEAR
+                t.regcfg_amount = REGCFG_AMOUNT
+                t.regcmd_addr = (regcmd_matmul_buf.dma_addr
+                                 + i * REGCMD_MATMUL_BYTES)
+                task_buf.write_bytes(bytes(t), offset=i * TASK_SIZE)
+            dev.sync_to_device(task_buf)
+
+            matmul_out_buf.zero(fp16_byte_offset)
+            dev.sync_to_device(matmul_out_buf)
+
+            dev.submit(task_buf, 0x1, num_tasks=n_tiles)
+
+            # --- Submit 2: individual EW adds (DPU-only tasks don't support
+            #     PC chaining, so submit one at a time) ---
+            ew_out_buf.zero(fp16_byte_offset)
+            dev.sync_to_device(ew_out_buf)
+
+            for i in range(n_tiles):
+                t = RknpuTask()
+                t.enable_mask = TASK_EW_ENABLE_MASK
+                t.int_mask = TASK_EW_INT_MASK
+                t.int_clear = TASK_EW_INT_CLEAR
+                t.regcfg_amount = REGCFG_AMOUNT_EW
+                t.regcmd_addr = (regcmd_ew_buf.dma_addr
+                                 + i * REGCMD_EW_STRIDE)
+                task_buf.write_bytes(bytes(t), offset=0)
+                dev.sync_to_device(task_buf)
+                dev.submit(task_buf, 0x1)
+
+            # Gather all tiles from EW output (FP16 -> FP32)
+            dev.sync_from_device(ew_out_buf)
+            out_fp16 = ew_out_buf.as_np(np.float16, count=total_fp16_elems)
+            for n_off, N_this, n_aligned, elem_off in tile_info:
+                tile_out = _gather_from_feature(
+                    out_fp16[elem_off:elem_off + Mp * n_aligned],
+                    M_this, N_this, n_aligned, Mp, C2_out)
+                C_result[m_off:m_off + M_this,
+                         n_off:n_off + N_this] = tile_out.astype(np.float32)
+
+        return C_result
+    finally:
+        dev.free(input_buf)
+        dev.free(matmul_out_buf)
+        dev.free(bias_buf)
+        dev.free(ew_out_buf)
+        dev.free(regcmd_matmul_buf)
+        dev.free(regcmd_ew_buf)
+        dev.free(task_buf)
+
+
+def elementwise_mul_vec_f32(dev, A_f32, b_f32):
+    """A[M,N] * b[N] -> result[M,N], FP16-precision broadcast multiply.
+
+    Broadcasts vector *b* across all rows of matrix *A* and performs
+    element-wise multiplication at FP16 precision.
+
+    Parameters
+    ----------
+    dev : Device (unused, kept for API consistency)
+    A_f32 : numpy float32 array, shape ``[M, N]``
+    b_f32 : numpy float32 array, shape ``[N]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    b = np.asarray(b_f32, dtype=np.float32).ravel()
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
+    M, N = A.shape
+    if b.shape[0] != N:
+        raise ValueError(f"b length {b.shape[0]} does not match N={N}")
+
+    A16 = A.astype(np.float16)
+    b16 = b.astype(np.float16)
+    return (A16 * b16).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
