@@ -41,6 +41,10 @@ NPU_MAX_N_PER_SUBMIT = 8192
 NPU_CBUF_BANK_SIZE = 32768   # 32 KB per CBUF bank
 NPU_CBUF_BANKS = 12          # 12 banks per core
 
+# Register field limits
+NPU_MAX_DPU_DIM = 8192      # 13-bit fields (0x1FFF): max dim when stored as dim-1
+NPU_MAX_CNA_DIM = 2048      # 11-bit CNA datain height/width (0x7FF)
+
 # ---------------------------------------------------------------------------
 # Hardware register offsets
 # ---------------------------------------------------------------------------
@@ -805,8 +809,16 @@ def gen_pool(ops, H, W, C, kH, kW, stride_h, stride_w,
     precision : int
         PREC_FLOAT16 or PREC_INT8.
     """
+    if stride_h < 1 or stride_w < 1:
+        raise ValueError(f"Strides must be >= 1, got stride_h={stride_h}, stride_w={stride_w}")
+    if kH < 1 or kW < 1:
+        raise ValueError(f"Kernel dims must be >= 1, got kH={kH}, kW={kW}")
     H_out = (H + pad_top + pad_bottom - kH) // stride_h + 1
     W_out = (W + pad_left + pad_right - kW) // stride_w + 1
+    if H_out < 1 or W_out < 1:
+        raise ValueError(f"Pool output dims must be >= 1, got H_out={H_out}, W_out={W_out}")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM} (13-bit register)")
     c2 = 8 if precision == PREC_FLOAT16 else 16
     elem = 2 if precision == PREC_FLOAT16 else 1
     i = 0
@@ -908,7 +920,10 @@ def gen_elementwise(ops, H, C, src_a_dma, src_b_dma, dst_dma):
     src_a_dma, src_b_dma, dst_dma : int
         DMA addresses for the two inputs and the output.
     """
-    assert H % 8 == 0, f"H must be a multiple of 8, got {H}"
+    if H % 8 != 0:
+        raise ValueError(f"H must be a multiple of 8, got {H}")
+    if H > NPU_MAX_DPU_DIM or C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H={H}, C={C}: max {NPU_MAX_DPU_DIM} (13-bit register)")
     C2 = 8  # FP16 channel group
 
     # Surface stride: C_width * 8_channels * 2_bytes = C * 16

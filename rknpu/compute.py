@@ -21,6 +21,7 @@ from .regcmd import (
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
+    NPU_MAX_DPU_DIM,
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
@@ -220,6 +221,8 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
     -------
     numpy float32 array, shape ``[M, N]``
     """
+    if M < 1 or K < 1 or N < 1:
+        raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
     K_aligned = align_up(K, 32)
     Mp = pad_m(M)
     C2_in = 8    # FP16 input
@@ -302,6 +305,8 @@ def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
     -------
     numpy int32 array, shape ``[M, N]``
     """
+    if M < 1 or K < 1 or N < 1:
+        raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
     K_aligned = align_up(K, 64)
     Mp = pad_m(M)
     C2_in = 16
@@ -387,6 +392,8 @@ def matmul_f32(dev, A, weights_buf, N, core_mask=0x7, relu=False):
     numpy float32 array, shape ``[M, N]``
     """
     A = np.asarray(A, dtype=np.float32)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
     M, K = A.shape
     A_fp16 = A.astype(np.float16)
     return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask, relu=relu)
@@ -412,8 +419,11 @@ def linear_f32(dev, A, weights_buf, bias, N, core_mask=0x7, relu=False):
     -------
     numpy float32 array, shape ``[M, N]``
     """
+    bias_arr = np.asarray(bias, dtype=np.float32).ravel()
+    if bias_arr.shape[0] != N:
+        raise ValueError(f"Bias length {bias_arr.shape[0]} does not match N={N}")
     C = matmul_f32(dev, A, weights_buf, N, core_mask)
-    C += np.asarray(bias, dtype=np.float32).ravel()
+    C += bias_arr
     if relu:
         np.maximum(C, 0, out=C)
     return C
@@ -661,6 +671,8 @@ def conv2d_f32(dev, input_f32, H, W, C, weights_buf, N,
 
     H_out = (H + 2 * pad_h - kH) // stride_h + 1
     W_out = (W + 2 * pad_w - kW) // stride_w + 1
+    if H_out < 1 or W_out < 1:
+        raise ValueError(f"Conv output dims must be >= 1, got H_out={H_out}, W_out={W_out}")
 
     C_aligned = align_up(C, 32)
     C2_in = 8
@@ -812,6 +824,10 @@ def elementwise_add_f32(dev, A_f32, B_f32):
 
     # H must be aligned to 8 for the channel dimension
     H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM} (13-bit register)")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM} (13-bit register)")
     C2 = 8  # FP16 channel group
 
     # Feature layout [H_aligned/8, 1, C, 8]: width=C, height=1, channels=H_aligned
@@ -896,12 +912,22 @@ def pool_f32(dev, input_f32, H, W, C, kH, kW, stride_h, stride_w,
     -------
     numpy float32 array, shape ``[H_out, W_out, C]``
     """
+    if H < 1 or W < 1 or C < 1:
+        raise ValueError(f"Dimensions must be >= 1, got H={H}, W={W}, C={C}")
+    if kH < 1 or kW < 1:
+        raise ValueError(f"Kernel dims must be >= 1, got kH={kH}, kW={kW}")
+    if stride_h < 1 or stride_w < 1:
+        raise ValueError(f"Strides must be >= 1, got stride_h={stride_h}, stride_w={stride_w}")
     inp = np.asarray(input_f32, dtype=np.float32).reshape(H, W, C)
 
     H_out = (H + 2 * pad_h - kH) // stride_h + 1
     W_out = (W + 2 * pad_w - kW) // stride_w + 1
+    if H_out < 1 or W_out < 1:
+        raise ValueError(f"Pool output dims must be >= 1, got H_out={H_out}, W_out={W_out}")
 
     C_aligned = align_up(C, 32)
+    if C_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C_aligned={C_aligned}: max {NPU_MAX_DPU_DIM} (13-bit register)")
     C2 = 8  # FP16
 
     input_size = C_aligned * H * W * 2
