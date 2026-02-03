@@ -37,13 +37,22 @@ TASK_EW_INT_MASK = 0x0300     # DPU group 0+1
 TASK_EW_INT_CLEAR = 0x1FFFF
 
 # Hardware limits
-NPU_MAX_N_PER_SUBMIT = 8192
+NPU_MAX_N_PER_SUBMIT = 8192  # Max output channels (N) per single CNA+DPU task.
+                              # Empirically verified: N_aligned=8192 PASS, 8208 FAIL.
+                              # The 14-bit weight_kernels register can ENCODE up to
+                              # 16383, but the hardware silently produces wrong results
+                              # beyond 8192.  Software N-tiling is required for larger N.
 NPU_CBUF_BANK_SIZE = 32768   # 32 KB per CBUF bank
 NPU_CBUF_BANKS = 12          # 12 banks per core
 
 # Register field limits
 NPU_MAX_DPU_DIM = 8192      # 13-bit fields (0x1FFF): max dim when stored as dim-1
 NPU_MAX_CNA_DIM = 2048      # 11-bit CNA datain height/width (0x7FF)
+
+# EW-specific limits (probed empirically)
+NPU_MAX_EW_WIDTH = 8176     # Max EW cube_w+1 dimension.  cube_w=8175 (C=8176) PASS,
+                             # cube_w=8176 (C=8177) times out.  cube_c (channel dim)
+                             # works up to 8192 — only cube_w has this lower limit.
 
 # ---------------------------------------------------------------------------
 # Hardware register offsets
@@ -650,6 +659,15 @@ def fill_matmul_descriptors(M, K, N, input_dma, weights_dma, output_dma,
     cna.conv_mode = DIRECT_CONV
     cna.in_precision = pc.cna_precision
     cna.proc_precision = pc.cna_precision
+
+    # feature_grains is encoded in 10 bits (& 0x3FF), max value 1023.
+    # feature_grains = Mp + 1, so Mp must be <= 1022.
+    # Use MatmulContext for larger M (it handles M-tiling internally).
+    if Mp + 1 > 1023:
+        raise ValueError(
+            f"M_padded={Mp}: feature_grains={Mp+1} exceeds 10-bit register max "
+            f"(1023). Use MatmulContext for M > 1020."
+        )
     cna.feature_grains = Mp + 1
     cna.conv_x_stride = 1
     cna.conv_y_stride = 1
@@ -1089,8 +1107,10 @@ def gen_elementwise(ops, H, C, src_a_dma, src_b_dma, dst_dma):
     """
     if H % 8 != 0:
         raise ValueError(f"H must be a multiple of 8, got {H}")
-    if H > NPU_MAX_DPU_DIM or C > NPU_MAX_DPU_DIM:
-        raise ValueError(f"H={H}, C={C}: max {NPU_MAX_DPU_DIM} (13-bit register)")
+    if H > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H={H}: max {NPU_MAX_DPU_DIM} (13-bit register)")
+    if C > NPU_MAX_EW_WIDTH:
+        raise ValueError(f"C={C}: max {NPU_MAX_EW_WIDTH} (EW cube_w hardware limit)")
 
     C2 = 8  # FP16 channel group
     surf_stride = C * C2 * 2  # C_width * 8_channels * 2_bytes

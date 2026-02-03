@@ -40,12 +40,19 @@ def test_existing_validations():
         np.zeros((8200, 16), dtype=np.float32),
     ), "ew_add H=8200 (exceeds 8192)")
 
-    # EW: C > 8192
+    # EW: C > 8176 (EW cube_w hardware limit)
     ok &= expect_error(ValueError, lambda: elementwise_add_f32(
         None,
         np.zeros((8, 9000), dtype=np.float32),
         np.zeros((8, 9000), dtype=np.float32),
-    ), "ew_add C=9000 (exceeds 8192)")
+    ), "ew_add C=9000 (exceeds 8176)")
+
+    # EW: C=8177 fails on hardware (just past the 8176 limit)
+    ok &= expect_error(ValueError, lambda: elementwise_add_f32(
+        None,
+        np.zeros((8, 8177), dtype=np.float32),
+        np.zeros((8, 8177), dtype=np.float32),
+    ), "ew_add C=8177 (exceeds 8176)")
 
     # EW: shape mismatch
     ok &= expect_error(ValueError, lambda: elementwise_add_f32(
@@ -70,6 +77,11 @@ def test_existing_validations():
     ok &= expect_error(ValueError, lambda: fill_matmul_descriptors(
         4096, 4096, 16, 0, 0, 0, False, PREC_FP16_CFG,
     ), "matmul CBUF overflow (M=4096, K=4096)")
+
+    # Matmul: feature_grains overflow (M=1024 -> Mp=1024, fg=1025 > 10-bit max)
+    ok &= expect_error(ValueError, lambda: fill_matmul_descriptors(
+        1024, 32, 16, 0, 0, 0, False, PREC_FP16_CFG,
+    ), "matmul feature_grains overflow (M=1024)")
 
     # Matmul: A not 2-D
     ok &= expect_error(ValueError, lambda: matmul_f32(

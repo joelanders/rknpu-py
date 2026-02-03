@@ -69,10 +69,10 @@ EW_H_BOUNDARY = [
                         128, 256, 512, 1024, 2048, 4096, 8192]
 ]
 
-# EW add: C near NPU_MAX_DPU_DIM boundary
+# EW add: C near NPU_MAX_EW_WIDTH boundary (8176, not 8192)
 EW_C_BOUNDARY = [
     (8, C) for C in [1, 2, 7, 8, 15, 16, 32, 64, 128, 256,
-                      512, 1024, 2048, 4096, 8000, 8192]
+                      512, 1024, 2048, 4096, 8000, 8176]
 ]
 
 # EW vec: M sweep (pad_m edge cases)

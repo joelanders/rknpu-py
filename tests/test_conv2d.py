@@ -59,10 +59,14 @@ CONV_N_SWEEP = [
 CONV_RELU = [(8, 8, 32, 16, 3, 3, 1, 1, 1, 1)]
 
 # Larger spatial dimensions
+# Note: (32, 32, 32, 16, 3, 3) overflows CBUF (M=1024, K_eff=288 → 18 banks > 11).
+# Only 1x1 kernels or smaller spatial dims fit.
 CONV_LARGE_SPATIAL = [
     (16, 16, 32, 16, 3, 3, 1, 1, 1, 1),
-    (32, 32, 32, 16, 3, 3, 1, 1, 1, 1),
-    (32, 32, 32, 16, 1, 1, 1, 1, 0, 0),
+    # (32, 32, ..., 1, 1) has M=1024, exceeding feature_grains 10-bit max (1023).
+    # Use 30x30 instead: M=900, well within the limit.
+    (30, 30, 32, 16, 1, 1, 1, 1, 0, 0),
+    (16, 16, 64, 16, 1, 1, 1, 1, 0, 0),
 ]
 
 

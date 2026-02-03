@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared fixtures and helpers for rknpu tests."""
+import gc
 import numpy as np
 from rknpu import Device
 
@@ -13,6 +14,20 @@ def get_device():
     if _device is None:
         _device = Device()
     return _device
+
+
+def close_device():
+    """Close and discard the shared device. Forces GC to release DMA mmaps.
+
+    Call between test suites to avoid accumulated NPU state causing EINVAL
+    on large submissions.
+    """
+    global _device
+    if _device is not None:
+        _device.reset()
+        _device.close()
+        _device = None
+    gc.collect()
 
 
 def check_result(name, result, reference, tolerance, extra=""):

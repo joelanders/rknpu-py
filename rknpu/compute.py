@@ -21,7 +21,7 @@ from .regcmd import (
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
-    NPU_MAX_DPU_DIM,
+    NPU_MAX_DPU_DIM, NPU_MAX_EW_WIDTH,
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
@@ -866,8 +866,8 @@ def elementwise_add_f32(dev, A_f32, B_f32):
     H_aligned = align_up(H, 8)
     if H_aligned > NPU_MAX_DPU_DIM:
         raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM} (13-bit register)")
-    if C > NPU_MAX_DPU_DIM:
-        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM} (13-bit register)")
+    if C > NPU_MAX_EW_WIDTH:
+        raise ValueError(f"C={C}: max {NPU_MAX_EW_WIDTH} (EW cube_w hardware limit)")
     C2 = 8  # FP16 channel group
 
     # Feature layout [H_aligned/8, 1, C, 8]: width=C, height=1, channels=H_aligned

@@ -7,6 +7,7 @@ import os
 # Ensure the package root is on the path
 sys.path.insert(0, os.path.dirname(__file__))
 
+from tests.conftest import close_device
 from tests.test_layout import run_all as layout
 from tests.test_validation import run_all as validation
 from tests.test_matmul_fp16 import run_all as matmul_fp16
@@ -17,6 +18,7 @@ from tests.test_elementwise import run_all as elementwise
 from tests.test_conv2d import run_all as conv2d
 from tests.test_pool import run_all as pool
 from tests.test_chaining import run_all as chaining
+from tests.test_probe_hw_limits import run_all as probe
 
 ok = True
 
@@ -24,15 +26,29 @@ ok = True
 ok &= layout()
 ok &= validation()
 
-# Device tests
+# Device tests — close_device() between suites to reset NPU state and
+# release accumulated DMA mmaps, preventing EINVAL on large submissions.
 ok &= matmul_fp16()
+close_device()
+
 ok &= matmul_int8()
+close_device()
+
 ok &= matmul_context()
+close_device()
+
 ok &= linear()
+close_device()
+
 ok &= elementwise()
 ok &= conv2d()
 ok &= pool()
 ok &= chaining()
+close_device()
+
+# Hardware limit verification (uses fresh device per test)
+ok &= probe()
+close_device()
 
 print()
 print("=" * 50)
