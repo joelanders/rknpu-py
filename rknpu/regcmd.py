@@ -603,6 +603,27 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[111] = npuop(OP_ENABLE, PC_ENABLE_DPU | PC_ENABLE_CNA | PC_ENABLE, PC_OPERATION_ENABLE)
 
 
+def patch_pc_chain(ops, next_dma_addr, next_n_cmds=REGCMD_COUNT):
+    """Patch PC tail of a CNA+DPU task to chain to the next task.
+
+    The PC_BASE_ADDRESS regcmd (ops[108]) directly updates the hardware's
+    PC data fetch address — it must be an absolute DMA address.
+    PC_REGISTER_AMOUNTS (ops[109]) encodes the command count as
+    ``next_n_cmds // 2 - 1`` (matching kernel PC_DATA_AMOUNT formula).
+
+    Parameters
+    ----------
+    ops : numpy uint64 array (length REGCMD_COUNT)
+        Register commands for this task (already generated).
+    next_dma_addr : int
+        Absolute DMA address of the next task's regcmd blob.
+    next_n_cmds : int
+        Number of 64-bit register commands in the next task (default 112).
+    """
+    ops[108] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[109] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
 # ---------------------------------------------------------------------------
 # fill_matmul_descriptors
 # ---------------------------------------------------------------------------

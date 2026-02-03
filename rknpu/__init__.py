@@ -19,7 +19,7 @@ Quick start::
 """
 from .device import Device, Buffer, MEM_DEFAULT, MEM_TASK
 from .layout import feature_index, weight_index_fp16, weight_index_int8
-from .regcmd import pad_m, REGCMD_COUNT, REGCMD_COUNT_PPU, REGCMD_COUNT_EW
+from .regcmd import pad_m, patch_pc_chain, REGCMD_COUNT, REGCMD_COUNT_PPU, REGCMD_COUNT_EW
 from .compute import (
     MatmulContext,
     matmul_f32,
@@ -37,7 +37,7 @@ from .jit import CapturedJit, CPURunner, NPURunner, ExecItem
 __all__ = [
     "Device", "Buffer", "MEM_DEFAULT", "MEM_TASK",
     "feature_index", "weight_index_fp16", "weight_index_int8",
-    "pad_m",
+    "pad_m", "patch_pc_chain",
     "MatmulContext",
     "matmul_f32", "matmul_fp16", "matmul_int8",
     "linear_f32", "elementwise_add_f32",

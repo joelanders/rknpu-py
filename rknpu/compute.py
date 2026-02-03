@@ -77,6 +77,9 @@ def compute_segments(N, core_mask, n_align):
 # Task filling
 # ---------------------------------------------------------------------------
 
+TASK_SIZE = ctypes.sizeof(RknpuTask)
+
+
 def fill_task(task_buf, regcmd_dma):
     """Write a standard CNA+DPU task struct into *task_buf*."""
     t = RknpuTask()
@@ -86,6 +89,18 @@ def fill_task(task_buf, regcmd_dma):
     t.regcfg_amount = REGCFG_AMOUNT
     t.regcmd_addr = regcmd_dma
     task_buf.write_bytes(bytes(t))
+
+
+def fill_tasks(task_buf, regcmd_dma_addrs):
+    """Write multiple CNA+DPU task structs into *task_buf*."""
+    for i, addr in enumerate(regcmd_dma_addrs):
+        t = RknpuTask()
+        t.enable_mask = TASK_ENABLE_MASK
+        t.int_mask = TASK_INT_MASK
+        t.int_clear = TASK_INT_CLEAR
+        t.regcfg_amount = REGCFG_AMOUNT
+        t.regcmd_addr = addr
+        task_buf.write_bytes(bytes(t), offset=i * TASK_SIZE)
 
 
 def fill_pool_task(task_buf, regcmd_dma):
@@ -475,12 +490,15 @@ class MatmulContext:
             if capped < self.M_tile:
                 self.M_tile = capped
 
-        # Allocate DMA buffers sized for one M-tile.
+        # Number of N-tiles (for chained submission).
+        self.n_tiles = (N + NPU_MAX_N_PER_SUBMIT - 1) // NPU_MAX_N_PER_SUBMIT
+
+        # Allocate DMA buffers sized for one M-tile, all N-tiles chained.
         Mp_tile = pad_m(self.M_tile)
-        input_size = Mp_tile * self.K_aligned * 2      # FP16
-        output_size = Mp_tile * self.N_aligned * 4      # FP32
-        regcmd_size = REGCMD_COUNT * 8
-        task_size = ctypes.sizeof(RknpuTask)
+        input_size = Mp_tile * self.K_aligned * 2               # FP16
+        output_size = Mp_tile * self.N_aligned * 4               # FP32 (covers all N-tiles)
+        regcmd_size = REGCMD_COUNT * 8 * self.n_tiles            # one blob per N-tile
+        task_size = ctypes.sizeof(RknpuTask) * self.n_tiles      # one task per N-tile
 
         self.input_buf = dev.alloc(input_size)
         self.output_buf = dev.alloc(output_size)
@@ -557,36 +575,52 @@ class MatmulContext:
             inp[scatter_idx] = a_fp16.ravel()
             dev.sync_to_device(self.input_buf)
 
-            # N-tiling loop (single core).
-            for n_off in range(0, N, NPU_MAX_N_PER_SUBMIT):
+            # N-tiling: generate all regcmds + task structs, single submit.
+            REGCMD_BYTES = REGCMD_COUNT * 8
+            n_tiles = self.n_tiles
+            output_byte_offset = 0
+            regcmd_dma_addrs = []
+            tile_info = []  # (n_off, N_this, N_this_aligned, output_elem_offset)
+
+            all_ops = self.regcmd_buf.as_np(np.uint64,
+                                            count=REGCMD_COUNT * n_tiles)
+            for i, n_off in enumerate(range(0, N, NPU_MAX_N_PER_SUBMIT)):
                 N_this = min(N - n_off, NPU_MAX_N_PER_SUBMIT)
                 N_this_aligned = align_up(N_this, 16)
 
-                ops = self.regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+                ops = all_ops[i * REGCMD_COUNT : (i + 1) * REGCMD_COUNT]
                 w_off = int(weight_index_fp16(K_aligned, n_off + 1, 1)) * 2
                 gen_matmul_fp16(
                     ops, M_this, K_aligned, N_this_aligned,
                     self.input_buf.dma_addr,
                     weights_buf.dma_addr + w_off,
-                    self.output_buf.dma_addr,
+                    self.output_buf.dma_addr + output_byte_offset,
                 )
+                regcmd_dma_addrs.append(
+                    self.regcmd_buf.dma_addr + i * REGCMD_BYTES)
+                tile_info.append((n_off, N_this, N_this_aligned,
+                                  output_byte_offset // 4))
+                output_byte_offset += Mp * N_this_aligned * 4
 
-                fill_task(self.task_buf, self.regcmd_buf.dma_addr)
-                dev.sync_to_device(self.regcmd_buf)
-                dev.sync_to_device(self.task_buf)
+            N_aligned_total = output_byte_offset // (Mp * 4)
 
-                self.output_buf.zero(Mp * N_this_aligned * 4)
-                dev.sync_to_device(self.output_buf)
+            fill_tasks(self.task_buf, regcmd_dma_addrs)
+            dev.sync_to_device(self.regcmd_buf)
+            dev.sync_to_device(self.task_buf)
 
-                dev.submit(self.task_buf, 0x1)
+            self.output_buf.zero(Mp * N_aligned_total * 4)
+            dev.sync_to_device(self.output_buf)
 
-                dev.sync_from_device(self.output_buf)
-                out_data = self.output_buf.as_np(
-                    np.float32, count=Mp * N_this_aligned)
+            dev.submit(self.task_buf, 0x1, num_tasks=n_tiles)
+
+            dev.sync_from_device(self.output_buf)
+
+            all_out = self.output_buf.as_np(np.float32,
+                                            count=Mp * N_aligned_total)
+            for n_off, N_this, N_this_aligned, elem_offset in tile_info:
                 gather_idx = self._gather_idx(M_this, N_this, N_this_aligned)
-                out[m_off:m_off + M_this,
-                    n_off:n_off + N_this] = \
-                    out_data[gather_idx].reshape(M_this, N_this)
+                out[m_off:m_off + M_this, n_off:n_off + N_this] = \
+                    all_out[elem_offset + gather_idx].reshape(M_this, N_this)
 
         return out
 
