@@ -16,12 +16,15 @@ from .device import (
 )
 from .regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
+    REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
+    TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
+    gen_elementwise,
     pad_m,
 )
 from .layout import feature_index, weight_index_fp16, weight_index_int8
@@ -202,7 +205,7 @@ def _gather_from_feature(src, M, N_size, N_aligned, Mp, C2):
 # matmul_fp16
 # ---------------------------------------------------------------------------
 
-def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7):
+def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
     """FP16 x FP16 -> FP32 matrix multiplication on the NPU.
 
     Parameters
@@ -210,6 +213,8 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7):
     A_fp16 : numpy float16 array, shape ``[M, K]``
     weights_buf : Buffer
         Pre-packed FP16 weights.
+    relu : bool
+        Fuse ReLU activation.
 
     Returns
     -------
@@ -257,6 +262,7 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7):
                 input_buf.dma_addr,
                 weights_buf.dma_addr + weight_offset,
                 output_buf.dma_addr,
+                relu=relu,
             )
 
             fill_task(task_buf, regcmd_buf.dma_addr)
@@ -367,12 +373,14 @@ def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
 # matmul_f32 (convenience: FP32 in/out)
 # ---------------------------------------------------------------------------
 
-def matmul_f32(dev, A, weights_buf, N, core_mask=0x7):
+def matmul_f32(dev, A, weights_buf, N, core_mask=0x7, relu=False):
     """FP32-in / FP32-out matrix multiplication.
 
     Parameters
     ----------
     A : numpy float32 array, shape ``[M, K]``
+    relu : bool
+        Fuse ReLU activation.
 
     Returns
     -------
@@ -381,7 +389,34 @@ def matmul_f32(dev, A, weights_buf, N, core_mask=0x7):
     A = np.asarray(A, dtype=np.float32)
     M, K = A.shape
     A_fp16 = A.astype(np.float16)
-    return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask)
+    return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask, relu=relu)
+
+
+# ---------------------------------------------------------------------------
+# linear_f32 (matmul + bias)
+# ---------------------------------------------------------------------------
+
+def linear_f32(dev, A, weights_buf, bias, N, core_mask=0x7, relu=False):
+    """FP32-in / FP32-out linear layer: C = A @ W + bias.
+
+    Parameters
+    ----------
+    A : numpy float32 array, shape ``[M, K]``
+    weights_buf : Buffer
+        Pre-packed FP16 weights from :func:`prepare_weights_fp16`.
+    bias : numpy float32 array, shape ``[N]``
+    relu : bool
+        Fuse ReLU activation (applied after bias add on CPU).
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    C = matmul_f32(dev, A, weights_buf, N, core_mask)
+    C += np.asarray(bias, dtype=np.float32).ravel()
+    if relu:
+        np.maximum(C, 0, out=C)
+    return C
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +759,122 @@ def conv2d_f32(dev, input_f32, H, W, C, weights_buf, N,
         return output
     finally:
         dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# Elementwise task filling
+# ---------------------------------------------------------------------------
+
+def fill_ew_task(task_buf, regcmd_dma):
+    """Write a DPU+DPU_RDMA elementwise task struct into *task_buf*."""
+    t = RknpuTask()
+    t.enable_mask = TASK_EW_ENABLE_MASK
+    t.int_mask = TASK_EW_INT_MASK
+    t.int_clear = TASK_EW_INT_CLEAR
+    t.regcfg_amount = REGCFG_AMOUNT_EW
+    t.regcmd_addr = regcmd_dma
+    task_buf.write_bytes(bytes(t))
+
+
+# ---------------------------------------------------------------------------
+# elementwise_add_f32
+# ---------------------------------------------------------------------------
+
+def elementwise_add_f32(dev, A_f32, B_f32):
+    """FP32-in / FP32-out element-wise addition on the NPU.
+
+    Both inputs must have the same shape ``[H, C]`` where C is a multiple of 8.
+    Internally computes in FP16: result = fp16(A) + fp16(B), returned as FP32.
+
+    Uses the DPU EW unit in add mode.  Data is stored in the transposed
+    feature layout ``[H/8, 1, C, 8]`` where H becomes channels and C becomes
+    width.  The DPU_RDMA reads both operands and the EW unit adds them.
+
+    Parameters
+    ----------
+    A_f32, B_f32 : numpy float32 arrays, same shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    B = np.asarray(B_f32, dtype=np.float32)
+    if A.shape != B.shape:
+        raise ValueError(f"Shape mismatch: {A.shape} vs {B.shape}")
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+        B = B.reshape(1, -1)
+    H, C = A.shape
+
+    # H must be aligned to 8 for the channel dimension
+    H_aligned = align_up(H, 8)
+    C2 = 8  # FP16 channel group
+
+    # Feature layout [H_aligned/8, 1, C, 8]: width=C, height=1, channels=H_aligned
+    buf_elems = H_aligned * C  # total FP16 elements
+    buf_size = buf_elems * 2   # bytes
+    regcmd_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_a_buf = dev.alloc(buf_size)
+    input_b_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Scatter A and B to transposed feature layout [H_aligned/8, 1, C, 8]
+        # In this layout: "channel" = H row, "width" = C col, "height" = 1
+        a_fp16 = input_a_buf.as_np(np.float16, count=buf_elems)
+        b_fp16 = input_b_buf.as_np(np.float16, count=buf_elems)
+        a_fp16[:] = 0
+        b_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        # feature_index(C_total, H_total, W_total, C2, c, h, w)
+        # Here: C_total=H_aligned (H is channels), H_total=1, W_total=C
+        # c = h_val+1 (row becomes channel), h = 1 (always), w = c_val+1
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+
+        a_fp16[idx] = A.astype(np.float16).ravel()
+        b_fp16[idx] = B.astype(np.float16).ravel()
+
+        dev.sync_to_device(input_a_buf)
+        dev.sync_to_device(input_b_buf)
+
+        # Generate register commands
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_elementwise(
+            ops, H_aligned, C,
+            input_a_buf.dma_addr,
+            input_b_buf.dma_addr,
+            output_buf.dma_addr,
+        )
+
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        # Submit to core 0
+        dev.submit(task_buf, 0x1)
+
+        # Gather output FP16 -> FP32
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = np.zeros((H, C), dtype=np.float32)
+        result[:] = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_a_buf)
+        dev.free(input_b_buf)
         dev.free(output_buf)
         dev.free(regcmd_buf)
         dev.free(task_buf)

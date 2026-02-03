@@ -3,7 +3,7 @@
 """Smoke test for RKNPU Python driver: FP32 matmul."""
 import numpy as np
 from rknpu import Device
-from rknpu.compute import matmul_f32, prepare_weights_fp16
+from rknpu.compute import matmul_f32, linear_f32, elementwise_add_f32, prepare_weights_fp16
 
 
 def test_matmul(M, K, N):
@@ -33,6 +33,78 @@ def test_matmul(M, K, N):
 
     # Tolerance: FP16 matmul accumulates in FP32, so error should be small.
     ok = max_err < 0.05
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_matmul_relu(M, K, N):
+    print(f"relu    M={M}, K={K}, N={N} ... ", end="", flush=True)
+
+    with Device() as dev:
+        W = np.random.randn(K, N).astype(np.float32) * 0.1
+        A = np.random.randn(M, K).astype(np.float32) * 0.1
+
+        wbuf = prepare_weights_fp16(dev, W, K, N)
+        C_npu = matmul_f32(dev, A, wbuf, N, relu=True)
+        dev.free(wbuf)
+
+    A16 = A.astype(np.float16).astype(np.float32)
+    W16 = W.astype(np.float16).astype(np.float32)
+    C_ref = np.maximum(A16 @ W16, 0)
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.05
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_linear(M, K, N):
+    print(f"linear  M={M}, K={K}, N={N} ... ", end="", flush=True)
+
+    with Device() as dev:
+        W = np.random.randn(K, N).astype(np.float32) * 0.1
+        A = np.random.randn(M, K).astype(np.float32) * 0.1
+        bias = np.random.randn(N).astype(np.float32) * 0.1
+
+        wbuf = prepare_weights_fp16(dev, W, K, N)
+        C_npu = linear_f32(dev, A, wbuf, bias, N)
+        dev.free(wbuf)
+
+    A16 = A.astype(np.float16).astype(np.float32)
+    W16 = W.astype(np.float16).astype(np.float32)
+    C_ref = A16 @ W16 + bias
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.1
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_elementwise_add(H, C):
+    print(f"ew_add  H={H}, C={C} ... ", end="", flush=True)
+
+    A = np.random.randn(H, C).astype(np.float32) * 0.5
+    B = np.random.randn(H, C).astype(np.float32) * 0.5
+
+    with Device() as dev:
+        C_npu = elementwise_add_f32(dev, A, B)
+
+    # CPU reference at FP16 precision
+    A16 = A.astype(np.float16).astype(np.float32)
+    B16 = B.astype(np.float16).astype(np.float32)
+    C_ref = (A16 + B16).astype(np.float16).astype(np.float32)
+
+    max_err = np.max(np.abs(C_npu - C_ref))
+    mean_err = np.mean(np.abs(C_npu - C_ref))
+    print(f"max_err={max_err:.6f}  mean_err={mean_err:.6f}  ", end="")
+
+    ok = max_err < 0.01
     print("PASS" if ok else "FAIL")
     return ok
 
@@ -127,6 +199,18 @@ if __name__ == "__main__":
     # Matmul tests
     for M, K, N in [(1, 32, 16), (4, 64, 32), (16, 128, 64)]:
         all_ok &= test_matmul(M, K, N)
+
+    # ReLU fusion tests
+    for M, K, N in [(4, 64, 32), (16, 128, 64)]:
+        all_ok &= test_matmul_relu(M, K, N)
+
+    # Linear tests
+    for M, K, N in [(4, 64, 32), (16, 128, 64)]:
+        all_ok &= test_linear(M, K, N)
+
+    # Elementwise add tests (H must be multiple of 8)
+    for H, C in [(256, 768), (128, 64), (32, 32)]:
+        all_ok &= test_elementwise_add(H, C)
 
     all_ok &= test_pool()
     all_ok &= test_conv2d()

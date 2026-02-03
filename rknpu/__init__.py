@@ -19,12 +19,14 @@ Quick start::
 """
 from .device import Device, Buffer, MEM_DEFAULT, MEM_TASK
 from .layout import feature_index, weight_index_fp16, weight_index_int8
-from .regcmd import pad_m, REGCMD_COUNT, REGCMD_COUNT_PPU
+from .regcmd import pad_m, REGCMD_COUNT, REGCMD_COUNT_PPU, REGCMD_COUNT_EW
 from .compute import (
     MatmulContext,
     matmul_f32,
     matmul_fp16,
     matmul_int8,
+    linear_f32,
+    elementwise_add_f32,
     prepare_weights_fp16,
     conv2d_f32,
     prepare_conv2d_weights_fp16,
@@ -38,6 +40,7 @@ __all__ = [
     "pad_m",
     "MatmulContext",
     "matmul_f32", "matmul_fp16", "matmul_int8",
+    "linear_f32", "elementwise_add_f32",
     "prepare_weights_fp16",
     "conv2d_f32", "prepare_conv2d_weights_fp16",
     "pool_f32",

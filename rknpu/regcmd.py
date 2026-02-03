@@ -30,6 +30,12 @@ TASK_PPU_ENABLE_MASK = 0x0060  # PPU + PPU_RDMA (bits 5,6)
 TASK_PPU_INT_MASK = 0x0C00    # PPU done (bits 10,11)
 TASK_PPU_INT_CLEAR = 0x1FFFF
 
+REGCMD_COUNT_EW = 73        # register commands per DPU+DPU_RDMA elementwise task
+REGCFG_AMOUNT_EW = 69       # data commands (kernel adds 4 extra)
+TASK_EW_ENABLE_MASK = 0x0018  # DPU (bit 3) + DPU_RDMA (bit 4)
+TASK_EW_INT_MASK = 0x0300     # DPU group 0+1
+TASK_EW_INT_CLEAR = 0x1FFFF
+
 # Hardware limits
 NPU_MAX_N_PER_SUBMIT = 8192
 NPU_CBUF_BANK_SIZE = 32768   # 32 KB per CBUF bank
@@ -41,6 +47,7 @@ NPU_CBUF_BANKS = 12          # 12 banks per core
 
 # PC (Register File Fetch Unit)
 PC_OPERATION_ENABLE = 0x0008
+PC_BASE_ADDRESS = 0x0010
 PC_REGISTER_AMOUNTS = 0x0014
 
 # CNA (Convolution Neural-network Accelerator)
@@ -153,6 +160,26 @@ DPU_LUT_LE_SLOPE_SHIFT = 0x4124
 DPU_LUT_LO_SLOPE_SCALE = 0x4128
 DPU_LUT_LO_SLOPE_SHIFT = 0x412C
 
+# DPU_RDMA (DPU Read DMA — used for DPU-only elementwise ops)
+DPU_RDMA_S_POINTER = 0x5004
+DPU_RDMA_500C = 0x500C          # cube width (add mode)
+DPU_RDMA_5010 = 0x5010          # cube height
+DPU_RDMA_5014 = 0x5014          # cube channel
+DPU_RDMA_SRC_A_ADDR = 0x5018    # source A DMA address
+DPU_RDMA_501C = 0x501C
+DPU_RDMA_5020 = 0x5020
+DPU_RDMA_5028 = 0x5028
+DPU_RDMA_502C = 0x502C
+DPU_RDMA_5034 = 0x5034          # RDMA config / enable flags
+DPU_RDMA_EW_SRC_ADDR = 0x5038   # EW operand (source B) DMA address
+DPU_RDMA_EW_SURF_STRIDE = 0x5040  # EW surface stride
+DPU_RDMA_LINE_STRIDE = 0x5044
+DPU_RDMA_SURF_STRIDE = 0x5048
+DPU_RDMA_504C = 0x504C
+DPU_RDMA_5064 = 0x5064
+DPU_RDMA_BURST_CFG = 0x5068
+DPU_RDMA_506C = 0x506C
+
 # PPU (Post Processing Unit)
 PPU_S_POINTER = 0x6004
 PPU_DATA_CUBE_IN_WIDTH = 0x600C
@@ -191,6 +218,7 @@ BLOCK_PC = 0x0100
 BLOCK_CNA = 0x0200
 BLOCK_CORE = 0x0800
 BLOCK_DPU = 0x1000
+BLOCK_DPU_RDMA = 0x2000
 BLOCK_PPU = 0x4000
 BLOCK_PPU_RDMA = 0x8000
 
@@ -202,6 +230,7 @@ OP_REG_PC = BLOCK_PC | OP_01
 OP_REG_CNA = BLOCK_CNA | OP_01
 OP_REG_CORE = BLOCK_CORE | OP_01
 OP_REG_DPU = BLOCK_DPU | OP_01
+OP_REG_DPU_RDMA = BLOCK_DPU_RDMA | OP_01
 OP_REG_PPU = BLOCK_PPU | OP_01
 OP_REG_PPU_RDMA = BLOCK_PPU_RDMA | OP_01
 OP_NONE = 0x0000
@@ -210,6 +239,7 @@ OP_NONE = 0x0000
 PC_ENABLE = 0x01
 PC_ENABLE_CNA = 0x04
 PC_ENABLE_DPU = 0x08
+PC_ENABLE_DPU_RDMA = 0x10
 PC_ENABLE_PPU = 0x10
 
 # ---------------------------------------------------------------------------
@@ -854,6 +884,138 @@ def gen_pool(ops, H, W, C, kH, kW, stride_h, stride_w,
     while i < REGCMD_COUNT_PPU:
         ops[i] = npuop(OP_NONE, 0, 0)
         i += 1
+
+
+# ---------------------------------------------------------------------------
+# gen_elementwise: DPU-only element-wise add (73 register commands)
+# ---------------------------------------------------------------------------
+
+def gen_elementwise(ops, H, C, src_a_dma, src_b_dma, dst_dma):
+    """Generate 73 register commands for DPU+DPU_RDMA element-wise add.
+
+    Uses the DPU EW (element-wise) unit with flying_mode=1.  The DPU_RDMA
+    reads operand A from ``src_a_dma`` and operand B from ``src_b_dma``
+    (via the EW RDMA path), adds them, and writes the result to ``dst_dma``.
+
+    Data must be in NPU feature layout [H/8, 1, C, 8] (FP16), i.e. the
+    H dimension is treated as channels and C as width.
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT_EW
+    H, C : int
+        Tensor dimensions. H must be aligned to 8.
+    src_a_dma, src_b_dma, dst_dma : int
+        DMA addresses for the two inputs and the output.
+    """
+    assert H % 8 == 0, f"H must be a multiple of 8, got {H}"
+    C2 = 8  # FP16 channel group
+
+    # Surface stride: C_width * 8_channels * 2_bytes = C * 16
+    surf_stride = C * C2 * 2  # = C << 4
+
+    i = 0
+
+    # ---- S_POINTERs ----
+    ops[i] = npuop(OP_REG_DPU, 0x0E, DPU_S_POINTER); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER); i += 1
+
+    # ---- DPU configuration (from codebook Pattern C: add mode) ----
+    # feature_mode_cfg: 0x01E5 (flying_mode=1, output_mode, burst_len)
+    # No upper bits needed for single-tile (codebook uses 0x000001E5)
+    ops[i] = npuop(OP_REG_DPU, 0x01E5, DPU_FEATURE_MODE_CFG); i += 1
+
+    # data_format: 0x48000002 (add mode, different from copy mode 0x24000001)
+    ops[i] = npuop(OP_REG_DPU, 0x48000002, DPU_DATA_FORMAT); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OFFSET_PEND); i += 1
+    ops[i] = npuop(OP_REG_DPU, dst_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_DST_SURF_STRIDE); i += 1
+
+    # Cube dimensions: width=C, height=1, channels=H
+    ops[i] = npuop(OP_REG_DPU, (C - 1) & 0x1FFF, DPU_DATA_CUBE_WIDTH); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_DATA_CUBE_HEIGHT); i += 1  # height=1 → 0
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_DATA_CUBE_NOTCH); i += 1
+    cube_channel = ((H - 1) << 16) | (H - 1)
+    ops[i] = npuop(OP_REG_DPU, cube_channel, DPU_DATA_CUBE_CHANNEL); i += 1
+
+    # BS — bypassed
+    ops[i] = npuop(OP_REG_DPU, 0x53, DPU_BS_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_RELUX_CMP); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x02, DPU_BS_OW_CFG); i += 1  # simple output mode
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP); i += 1
+
+    # WDMA size: size_0 = H-1 (channels), size_1 = C-1 (width)
+    ops[i] = npuop(OP_REG_DPU, (H - 1) & 0xFFFF, DPU_WDMA_SIZE_0); i += 1
+    ops[i] = npuop(OP_REG_DPU, (C - 1) & 0xFFFF, DPU_WDMA_SIZE_1); i += 1
+
+    # BN — bypassed
+    ops[i] = npuop(OP_REG_DPU, 0x53, DPU_BN_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP); i += 1
+
+    # EW — ACTIVE: performs the addition (ew_cfg=0x108202C0)
+    ops[i] = npuop(OP_REG_DPU, 0x108202C0, DPU_EW_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
+
+    # Output conversion (dual scale for two-operand output)
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x00010001, DPU_OUT_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_SHIFT); i += 1
+
+    # EW operand values (all zero)
+    for reg in range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4):
+        ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
+
+    # Surface address = surf_stride (SRAM offset between A and B data)
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_SURFACE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_40C4); i += 1
+
+    # LUT (unused)
+    lut_regs = [
+        DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
+        DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
+        DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
+        DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
+    ]
+    for reg in lut_regs:
+        ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
+
+    # ---- DPU_RDMA configuration (17 registers) ----
+    # In add mode: 0x500C = width, 0x5010 = height, 0x5014 = channel
+    ops[i] = npuop(OP_REG_DPU_RDMA, (C - 1) & 0x1FFF, DPU_RDMA_500C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5010); i += 1  # height=1 → 0
+    ops[i] = npuop(OP_REG_DPU_RDMA, (H - 1) & 0x1FFF, DPU_RDMA_5014); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, src_a_dma & 0xFFFFFFFF, DPU_RDMA_SRC_A_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_501C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5020); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1
+    # 0x5034 = 0x40000008: bit 30 enables EW RDMA path, bit 3 = FP16 mode
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x40000008, DPU_RDMA_5034); i += 1
+    # 0x5038 = EW source address (operand B)
+    ops[i] = npuop(OP_REG_DPU_RDMA, src_b_dma & 0xFFFFFFFF, DPU_RDMA_EW_SRC_ADDR); i += 1
+    # 0x5040 = EW surface stride
+    ops[i] = npuop(OP_REG_DPU_RDMA, surf_stride & 0xFFFFFFFF, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    # 0x5044 = 0x17849 (constant for add mode, from codebook)
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+
+    # ---- PC control tail (4 commands) ----
+    ops[i] = npuop(OP_REG_PC, 0, PC_BASE_ADDRESS); i += 1
+    ops[i] = npuop(OP_REG_PC, REGCFG_AMOUNT_EW, PC_REGISTER_AMOUNTS); i += 1
+    ops[i] = npuop(OP_40, 0, 0); i += 1
+    ops[i] = npuop(OP_ENABLE, TASK_EW_ENABLE_MASK, PC_OPERATION_ENABLE); i += 1
+
+    assert i == REGCMD_COUNT_EW, f"Expected {REGCMD_COUNT_EW} commands, wrote {i}"
 
 
 # ---------------------------------------------------------------------------
