@@ -18,6 +18,7 @@ from tests.test_elementwise import run_all as elementwise
 from tests.test_conv2d import run_all as conv2d
 from tests.test_pool import run_all as pool
 from tests.test_chaining import run_all as chaining
+from tests.test_activations import run_all as activations
 from tests.test_probe_hw_limits import run_all as probe
 
 ok = True
@@ -44,6 +45,9 @@ ok &= elementwise()
 ok &= conv2d()
 ok &= pool()
 ok &= chaining()
+close_device()
+
+ok &= activations()
 close_device()
 
 # Hardware limit verification (uses fresh device per test)

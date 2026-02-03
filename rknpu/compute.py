@@ -17,6 +17,7 @@ from .device import (
 from .regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
     REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
+    REGCMD_COUNT_LUT_UPLOAD, REGCFG_AMOUNT_LUT_UPLOAD,
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
@@ -25,7 +26,8 @@ from .regcmd import (
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
-    gen_elementwise, gen_ew_op,
+    gen_elementwise, gen_ew_op, gen_bs_mul,
+    gen_lut_upload, gen_lut_execute,
     patch_pc_chain, pad_m,
 )
 from .layout import feature_index, weight_index_fp16, weight_index_int8
@@ -831,6 +833,17 @@ def fill_ew_task(task_buf, regcmd_dma):
     task_buf.write_bytes(bytes(t))
 
 
+def fill_lut_upload_task(task_buf, regcmd_dma):
+    """Write a DPU+DPU_RDMA LUT upload task struct into *task_buf*."""
+    t = RknpuTask()
+    t.enable_mask = TASK_EW_ENABLE_MASK
+    t.int_mask = TASK_EW_INT_MASK
+    t.int_clear = TASK_EW_INT_CLEAR
+    t.regcfg_amount = REGCFG_AMOUNT_LUT_UPLOAD
+    t.regcmd_addr = regcmd_dma
+    task_buf.write_bytes(bytes(t))
+
+
 # ---------------------------------------------------------------------------
 # elementwise_add_f32
 # ---------------------------------------------------------------------------
@@ -1314,6 +1327,248 @@ def elementwise_mul_vec_f32(dev, A_f32, b_f32):
     A16 = A.astype(np.float16)
     b16 = b.astype(np.float16)
     return (A16 * b16).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# scalar_mul_f32 (NPU BS multiply path)
+# ---------------------------------------------------------------------------
+
+def scalar_mul_f32(dev, A_f32, scalar):
+    """FP16-precision element-wise scalar multiplication on the NPU.
+
+    Uses the DPU BS multiply path to multiply every element of *A* by a
+    scalar constant.  Input and output are FP32 with FP16 internal precision.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+    scalar : float
+        Scalar value to multiply by.
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    # Encode scalar as FP16
+    scalar_fp16 = int(np.float16(scalar).view(np.uint16))
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM}")
+    C2 = 8  # FP16 channel group
+
+    # Feature layout [H_aligned/8, 1, C, 8]: H becomes channels, C becomes width
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2   # FP16 bytes
+    regcmd_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2   # width * C2 * elem_size
+
+    input_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Scatter A to transposed feature layout
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # Generate BS multiply register commands
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_bs_mul(
+            ops,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+            scalar_fp16=scalar_fp16,
+        )
+
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # Gather output FP16 -> FP32
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# tanh_f32 (NPU LUT-based activation)
+# ---------------------------------------------------------------------------
+
+def tanh_f32(dev, A_f32):
+    """FP16-precision tanh activation on the NPU using hardware LUT.
+
+    Uses a 2-step NPU pipeline:
+    1. Upload tanh LUT tables (513 LE + 513 LO entries)
+    2. Execute LUT activation with BN pre-scaling
+
+    The BN stage pre-scales inputs to map the tanh domain to the LUT index
+    range, the EW stage performs the LUT lookup, and the output conversion
+    produces the final FP16 result.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    from .lut_tables import TANH_LE_TABLE, TANH_LO_TABLE
+
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM}")
+    C2 = 8  # FP16 channel group
+
+    # Feature layout [H_aligned/8, 1, C, 8]: H becomes channels, C becomes width
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2   # FP16 bytes
+    regcmd_lut_size = REGCMD_COUNT_LUT_UPLOAD * 8
+    regcmd_exec_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2   # width * C2 * elem_size
+
+    input_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_lut_buf = dev.alloc(regcmd_lut_size)
+    regcmd_exec_buf = dev.alloc(regcmd_exec_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Scatter input to transposed feature layout
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # --- Submit 1: LUT upload ---
+        ops_lut = regcmd_lut_buf.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, TANH_LE_TABLE, TANH_LO_TABLE,
+                       dummy_dma=input_buf.dma_addr)
+
+        fill_lut_upload_task(task_buf, regcmd_lut_buf.dma_addr)
+        dev.sync_to_device(regcmd_lut_buf)
+        dev.sync_to_device(task_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 2: LUT execute (tanh) ---
+        ops_exec = regcmd_exec_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_lut_execute(
+            ops_exec,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_exec_buf.dma_addr)
+        dev.sync_to_device(regcmd_exec_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # Gather output FP16 -> FP32
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_lut_buf)
+        dev.free(regcmd_exec_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# gelu_f32 (NPU tanh + CPU composition)
+# ---------------------------------------------------------------------------
+
+def gelu_f32(dev, A_f32):
+    """GELU activation using NPU tanh + CPU composition.
+
+    Implements the sigmoid approximation used by SmolVLM::
+
+        GELU(x) = x * 0.5 * (1 + tanh(0.851 * x))
+
+    The tanh is computed on the NPU via hardware LUT.  The input scaling
+    and final composition are done on the CPU (cheap numpy ops).
+
+    Internal precision is FP16, matching the NPU pipeline.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+
+    # FP16 precision throughout (matches NPU semantics)
+    A16 = A.astype(np.float16)
+    # Scale by 0.851 = 1.702/2 at FP16 precision
+    scaled = (A16 * np.float16(0.851)).astype(np.float32)
+    # tanh on NPU via hardware LUT
+    t = tanh_f32(dev, scaled)
+    # Compose: GELU = x * 0.5 * (1 + tanh(0.851 * x))
+    return A16.astype(np.float32) * np.float32(0.5) * (np.float32(1.0) + t)
 
 
 # ---------------------------------------------------------------------------
