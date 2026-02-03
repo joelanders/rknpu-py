@@ -18,7 +18,8 @@ from .regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
-    NPU_MAX_N_PER_SUBMIT, PREC_FLOAT16,
+    NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
+    PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
     gen_conv_fp16, gen_pool,
     pad_m,
@@ -381,6 +382,175 @@ def matmul_f32(dev, A, weights_buf, N, core_mask=0x7):
     M, K = A.shape
     A_fp16 = A.astype(np.float16)
     return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask)
+
+
+# ---------------------------------------------------------------------------
+# Stateful matmul context (pre-allocated buffers, M/N-tiling)
+# ---------------------------------------------------------------------------
+
+class MatmulContext:
+    """Pre-allocated matmul context for repeated C[M,N] = A[M,K] @ W[K,N].
+
+    Eliminates per-call DMA buffer allocation.  Use :meth:`run` to execute.
+
+    Parameters
+    ----------
+    dev : Device
+    K, N : int
+        Weight dimensions (K = input features, N = output features).
+    max_M : int, optional
+        If > 0, caps internal buffer sizes.  Use ``max_M=1`` for single-token
+        inference to avoid over-allocating DMA buffers.
+    """
+
+    def __init__(self, dev, K, N, max_M=0):
+        self.dev = dev
+        self.K = K
+        self.N = N
+        self.K_aligned = align_up(K, 32)
+        self.N_aligned = align_up(N, 16)
+
+        # Compute M_tile from CBUF capacity (matches C implementation).
+        min_wb = ((32 * self.K_aligned + NPU_CBUF_BANK_SIZE // 2)
+                  + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+        if min_wb < 1:
+            min_wb = 1
+        max_fd_banks = NPU_CBUF_BANKS - min_wb
+        if max_fd_banks > NPU_CBUF_BANKS - 1:
+            max_fd_banks = NPU_CBUF_BANKS - 1
+        if max_fd_banks < 1:
+            max_fd_banks = 1
+        max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (self.K_aligned * 2)
+        self.M_tile = (max_pad_m // 4) * 4
+        if self.M_tile < 4:
+            self.M_tile = 4
+
+        if max_M > 0:
+            capped = ((max_M + 3) // 4) * 4
+            if capped < self.M_tile:
+                self.M_tile = capped
+
+        # Allocate DMA buffers sized for one M-tile.
+        Mp_tile = pad_m(self.M_tile)
+        input_size = Mp_tile * self.K_aligned * 2      # FP16
+        output_size = Mp_tile * self.N_aligned * 4      # FP32
+        regcmd_size = REGCMD_COUNT * 8
+        task_size = ctypes.sizeof(RknpuTask)
+
+        self.input_buf = dev.alloc(input_size)
+        self.output_buf = dev.alloc(output_size)
+        self.regcmd_buf = dev.alloc(regcmd_size)
+        self.task_buf = dev.alloc(task_size, MEM_TASK)
+
+        # Pre-computed scatter/gather index caches (keyed by M or (M, N_tile)).
+        self._scatter_cache = {}
+        self._gather_cache = {}
+
+    def _scatter_idx(self, M):
+        """Get (or compute) scatter indices for M rows, K columns."""
+        idx = self._scatter_cache.get(M)
+        if idx is None:
+            Mp = pad_m(M)
+            m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+            k_vals = np.arange(self.K, dtype=np.intp).reshape(1, self.K)
+            idx = feature_index(self.K_aligned, Mp, 1, 8,
+                                k_vals + 1, m_vals + 1, 1).ravel()
+            self._scatter_cache[M] = idx
+        return idx
+
+    def _gather_idx(self, M, N_tile, N_aligned):
+        """Get (or compute) gather indices for M rows from N_tile output columns."""
+        key = (M, N_tile, N_aligned)
+        idx = self._gather_cache.get(key)
+        if idx is None:
+            Mp = pad_m(M)
+            m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+            n_vals = np.arange(N_tile, dtype=np.intp).reshape(1, N_tile)
+            idx = feature_index(N_aligned, Mp, 1, 4,
+                                n_vals + 1, m_vals + 1, 1).ravel()
+            self._gather_cache[key] = idx
+        return idx
+
+    def run(self, A_f32, M, weights_buf, out=None):
+        """Execute C[M,N] = A[M,K] @ W[K,N].
+
+        Parameters
+        ----------
+        A_f32 : numpy float32 array, shape ``[M, K]`` (or flat ``[M*K]``).
+        M : int
+            Number of rows.
+        weights_buf : Buffer
+            Pre-packed FP16 weights from :func:`prepare_weights_fp16`.
+        out : numpy float32 array, optional
+            Pre-allocated output of shape ``[M, N]``.
+
+        Returns
+        -------
+        numpy float32 array, shape ``[M, N]``
+        """
+        dev = self.dev
+        K, N = self.K, self.N
+        K_aligned = self.K_aligned
+        M_tile = self.M_tile
+
+        A_f32 = np.asarray(A_f32, dtype=np.float32)
+        if A_f32.ndim == 1:
+            A_f32 = A_f32.reshape(M, K)
+
+        if out is None:
+            out = np.empty((M, N), dtype=np.float32)
+
+        for m_off in range(0, M, M_tile):
+            M_this = min(M - m_off, M_tile)
+            Mp = pad_m(M_this)
+
+            # Scatter FP32 -> FP16 in NPU feature layout.
+            inp = self.input_buf.as_np(np.float16, count=Mp * K_aligned)
+            inp[:] = 0
+            a_fp16 = A_f32[m_off:m_off + M_this].astype(np.float16)
+            scatter_idx = self._scatter_idx(M_this)
+            inp[scatter_idx] = a_fp16.ravel()
+            dev.sync_to_device(self.input_buf)
+
+            # N-tiling loop (single core).
+            for n_off in range(0, N, NPU_MAX_N_PER_SUBMIT):
+                N_this = min(N - n_off, NPU_MAX_N_PER_SUBMIT)
+                N_this_aligned = align_up(N_this, 16)
+
+                ops = self.regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+                w_off = int(weight_index_fp16(K_aligned, n_off + 1, 1)) * 2
+                gen_matmul_fp16(
+                    ops, M_this, K_aligned, N_this_aligned,
+                    self.input_buf.dma_addr,
+                    weights_buf.dma_addr + w_off,
+                    self.output_buf.dma_addr,
+                )
+
+                fill_task(self.task_buf, self.regcmd_buf.dma_addr)
+                dev.sync_to_device(self.regcmd_buf)
+                dev.sync_to_device(self.task_buf)
+
+                self.output_buf.zero(Mp * N_this_aligned * 4)
+                dev.sync_to_device(self.output_buf)
+
+                dev.submit(self.task_buf, 0x1)
+
+                dev.sync_from_device(self.output_buf)
+                out_data = self.output_buf.as_np(
+                    np.float32, count=Mp * N_this_aligned)
+                gather_idx = self._gather_idx(M_this, N_this, N_this_aligned)
+                out[m_off:m_off + M_this,
+                    n_off:n_off + N_this] = \
+                    out_data[gather_idx].reshape(M_this, N_this)
+
+        return out
+
+    def free(self):
+        """Free all DMA buffers."""
+        self.dev.free(self.input_buf)
+        self.dev.free(self.output_buf)
+        self.dev.free(self.regcmd_buf)
+        self.dev.free(self.task_buf)
 
 
 # ---------------------------------------------------------------------------

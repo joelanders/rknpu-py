@@ -43,7 +43,7 @@ import time
 import numpy as np
 
 from rknpu import Device
-from rknpu.compute import prepare_weights_fp16, matmul_f32
+from rknpu.compute import MatmulContext, prepare_weights_fp16
 
 
 # ---------------------------------------------------------------------------
@@ -56,11 +56,7 @@ CONFIG_SIZE = 7 * 4  # 7 x int32
 
 
 def read_checkpoint(path):
-    """Memory-map a checkpoint file and return (config, weights_data, mmap_obj).
-
-    The config is a dict with the 7 model hyperparameters.
-    weights_data is a numpy float32 view starting right after the config header.
-    """
+    """Memory-map a checkpoint file and return (config, weights_data, shared, mm)."""
     with open(path, "rb") as f:
         header = f.read(CONFIG_SIZE)
 
@@ -126,50 +122,53 @@ def map_weights(cfg, data, shared_weights):
 
 
 # ---------------------------------------------------------------------------
-# NPU weight preparation
+# NPU weight preparation + matmul contexts
 # ---------------------------------------------------------------------------
 
-def prepare_npu_weights(dev, cfg, w):
-    """Transpose and pack all weight matrices for NPU execution.
+def prepare_npu(dev, cfg, w):
+    """Prepare NPU weight buffers and MatmulContexts.
 
-    Checkpoint stores weights as [output x input] (row-major).
-    prepare_weights_fp16 expects [K x N] = [input x output].
-    So we transpose before packing.
+    Returns (npu_w, contexts) where contexts is a dict of MatmulContext objects.
     """
     dim = cfg["dim"]
     kv_dim = (cfg["dim"] * cfg["n_kv_heads"]) // cfg["n_heads"]
     hidden_dim = cfg["hidden_dim"]
     n_layers = cfg["n_layers"]
+    vocab_size = cfg["vocab_size"]
 
     npu_w = {}
     for name in ("wq", "wk", "wv", "wo", "w1", "w2", "w3"):
         npu_w[name] = []
 
     for l in range(n_layers):
-        # wq: [dim, dim] in checkpoint -> transpose to [dim, dim]
         npu_w["wq"].append(prepare_weights_fp16(dev, w["wq"][l].T.copy(), dim, dim))
-        # wk: [dim, kv_dim] -> T -> [kv_dim, dim] but NPU wants [K=dim, N=kv_dim]
         npu_w["wk"].append(prepare_weights_fp16(dev, w["wk"][l].T.copy(), dim, kv_dim))
         npu_w["wv"].append(prepare_weights_fp16(dev, w["wv"][l].T.copy(), dim, kv_dim))
-        # wo: [dim, dim]
         npu_w["wo"].append(prepare_weights_fp16(dev, w["wo"][l].T.copy(), dim, dim))
-        # w1: [dim, hidden_dim] -> T -> [hidden_dim, dim] but K=dim, N=hidden_dim
         npu_w["w1"].append(prepare_weights_fp16(dev, w["w1"][l].T.copy(), dim, hidden_dim))
-        # w2: [hidden_dim, dim] -> T -> [dim, hidden_dim] but K=hidden_dim, N=dim
         npu_w["w2"].append(prepare_weights_fp16(dev, w["w2"][l].T.copy(), hidden_dim, dim))
         npu_w["w3"].append(prepare_weights_fp16(dev, w["w3"][l].T.copy(), dim, hidden_dim))
-
         sys.stderr.write(f"\rpreparing weights: layer {l+1}/{n_layers}")
         sys.stderr.flush()
 
-    # classifier
-    npu_w["wcls"] = prepare_weights_fp16(dev, w["wcls"].T.copy(), dim, cfg["vocab_size"])
+    npu_w["wcls"] = prepare_weights_fp16(dev, w["wcls"].T.copy(), dim, vocab_size)
     sys.stderr.write("\n")
 
-    return npu_w
+    # Pre-allocated matmul contexts (one per distinct K,N shape, max_M=1).
+    ctx = {
+        "qo":       MatmulContext(dev, dim, dim, max_M=1),
+        "kv":       MatmulContext(dev, dim, kv_dim, max_M=1),
+        "ffn_up":   MatmulContext(dev, dim, hidden_dim, max_M=1),
+        "ffn_down": MatmulContext(dev, hidden_dim, dim, max_M=1),
+        "cls":      MatmulContext(dev, dim, vocab_size, max_M=1),
+    }
+
+    return npu_w, ctx
 
 
-def free_npu_weights(dev, npu_w):
+def free_npu(dev, npu_w, ctx):
+    for c in ctx.values():
+        c.free()
     for name in ("wq", "wk", "wv", "wo", "w1", "w2", "w3"):
         for buf in npu_w[name]:
             dev.free(buf)
@@ -177,12 +176,12 @@ def free_npu_weights(dev, npu_w):
 
 
 # ---------------------------------------------------------------------------
-# Transformer blocks (numpy)
+# Transformer blocks (numpy-vectorized)
 # ---------------------------------------------------------------------------
 
 def rmsnorm(x, weight):
-    ss = np.mean(x * x) + 1e-5
-    return weight * (x / math.sqrt(ss))
+    ss = np.dot(x, x) / x.shape[0] + 1e-5
+    return weight * (x * (1.0 / math.sqrt(ss)))
 
 
 def softmax(x):
@@ -191,23 +190,21 @@ def softmax(x):
     return e / np.sum(e)
 
 
-def npu_matmul(dev, x, weight_buf, N):
-    """Single-vector matmul: x [dim] -> out [N] via NPU."""
-    out = matmul_f32(dev, x.reshape(1, -1), weight_buf, N)
-    return out.ravel()
-
-
 # ---------------------------------------------------------------------------
 # Forward pass
 # ---------------------------------------------------------------------------
 
-def forward(dev, cfg, w, npu_w, state, token, pos):
+def forward(ctx, cfg, w, npu_w, state, token, pos):
     dim = cfg["dim"]
-    kv_dim = (dim * cfg["n_kv_heads"]) // cfg["n_heads"]
-    kv_mul = cfg["n_heads"] // cfg["n_kv_heads"]
-    hidden_dim = cfg["hidden_dim"]
-    head_size = dim // cfg["n_heads"]
     n_heads = cfg["n_heads"]
+    n_kv_heads = cfg["n_kv_heads"]
+    kv_mul = n_heads // n_kv_heads
+    head_size = dim // n_heads
+
+    key_cache = state["key_cache"]
+    value_cache = state["value_cache"]
+    rope_cos = state["rope_cos"]
+    rope_sin = state["rope_sin"]
 
     # Token embedding
     x = w["token_embedding_table"][token].copy()
@@ -216,83 +213,85 @@ def forward(dev, cfg, w, npu_w, state, token, pos):
         # Attention RMSNorm
         xb = rmsnorm(x, w["rms_att_weight"][l])
 
-        # KV cache offsets
-        key_cache = state["key_cache"]
-        value_cache = state["value_cache"]
+        # QKV matmuls (using pre-allocated contexts)
+        xb_2d = xb.reshape(1, -1)
+        q = ctx["qo"].run(xb_2d, 1, npu_w["wq"][l]).ravel()
+        k = ctx["kv"].run(xb_2d, 1, npu_w["wk"][l]).ravel()
+        v = ctx["kv"].run(xb_2d, 1, npu_w["wv"][l]).ravel()
 
-        # QKV matmuls
-        q = npu_matmul(dev, xb, npu_w["wq"][l], dim)
-        k = npu_matmul(dev, xb, npu_w["wk"][l], kv_dim)
-        v = npu_matmul(dev, xb, npu_w["wv"][l], kv_dim)
+        # RoPE (vectorized)
+        cos_p = rope_cos[pos]  # [head_size // 2]
+        sin_p = rope_sin[pos]
 
-        # Store k, v into cache
-        key_cache[l, pos, :] = k
-        value_cache[l, pos, :] = v
+        # Rotate q: tile cos/sin for all query heads
+        cos_q = np.tile(cos_p, n_heads)
+        sin_q = np.tile(sin_p, n_heads)
+        q0 = q[0::2].copy()
+        q1 = q[1::2].copy()
+        q[0::2] = q0 * cos_q - q1 * sin_q
+        q[1::2] = q0 * sin_q + q1 * cos_q
 
-        # RoPE
-        for i in range(0, dim, 2):
-            head_dim = i % head_size
-            freq = 1.0 / (10000.0 ** (head_dim / head_size))
-            val = pos * freq
-            fcr = math.cos(val)
-            fci = math.sin(val)
-            # Rotate q
-            v0, v1 = q[i], q[i + 1]
-            q[i] = v0 * fcr - v1 * fci
-            q[i + 1] = v0 * fci + v1 * fcr
-            # Rotate k (only up to kv_dim)
-            if i < kv_dim:
-                v0, v1 = k[i], k[i + 1]
-                k[i] = v0 * fcr - v1 * fci
-                k[i + 1] = v0 * fci + v1 * fcr
+        # Rotate k: tile for KV heads
+        cos_k = np.tile(cos_p, n_kv_heads)
+        sin_k = np.tile(sin_p, n_kv_heads)
+        k0 = k[0::2].copy()
+        k1 = k[1::2].copy()
+        k[0::2] = k0 * cos_k - k1 * sin_k
+        k[1::2] = k0 * sin_k + k1 * cos_k
 
-        # Update cache with rotated k
-        key_cache[l, pos, :] = k
+        # Store into KV cache
+        key_cache[l, pos] = k
+        value_cache[l, pos] = v
 
-        # Multihead attention
-        xb = np.zeros(dim, dtype=np.float32)
-        for h in range(n_heads):
-            q_h = q[h * head_size:(h + 1) * head_size]
-            att = np.empty(pos + 1, dtype=np.float32)
-            for t in range(pos + 1):
-                kh_idx = (h // kv_mul) * head_size
-                k_t = key_cache[l, t, kh_idx:kh_idx + head_size]
-                att[t] = np.dot(q_h, k_t) / math.sqrt(head_size)
-            att = softmax(att)
-            # Weighted sum of values
-            xb_h = np.zeros(head_size, dtype=np.float32)
-            for t in range(pos + 1):
-                vh_idx = (h // kv_mul) * head_size
-                v_t = value_cache[l, t, vh_idx:vh_idx + head_size]
-                xb_h += att[t] * v_t
-            xb[h * head_size:(h + 1) * head_size] = xb_h
+        # Multihead attention (vectorized)
+        Q = q.reshape(n_heads, head_size)                                    # [n_heads, head_size]
+        K_cache = key_cache[l, :pos + 1].reshape(pos + 1, n_kv_heads, head_size)  # [T, n_kv_heads, hs]
+        V_cache = value_cache[l, :pos + 1].reshape(pos + 1, n_kv_heads, head_size)
+
+        # Map each query head to its KV head (GQA)
+        kv_idx = np.arange(n_heads) // kv_mul
+        K_heads = K_cache[:, kv_idx]  # [T, n_heads, head_size]
+        V_heads = V_cache[:, kv_idx]
+
+        # Attention scores: [n_heads, T]
+        scores = np.einsum('hd,thd->ht', Q, K_heads) * (1.0 / math.sqrt(head_size))
+
+        # Softmax per head
+        scores_max = scores.max(axis=1, keepdims=True)
+        scores_exp = np.exp(scores - scores_max)
+        att = scores_exp / scores_exp.sum(axis=1, keepdims=True)
+
+        # Weighted sum of values -> [n_heads, head_size] -> [dim]
+        xb = np.einsum('ht,thd->hd', att, V_heads).ravel()
 
         # Output projection
-        xb2 = npu_matmul(dev, xb, npu_w["wo"][l], dim)
+        xb2 = ctx["qo"].run(xb.reshape(1, -1), 1, npu_w["wo"][l]).ravel()
 
         # Residual
-        x = x + xb2
+        x += xb2
 
         # FFN RMSNorm
         xb = rmsnorm(x, w["rms_ffn_weight"][l])
 
         # FFN: w2(silu(w1(x)) * w3(x))
-        hb = npu_matmul(dev, xb, npu_w["w1"][l], hidden_dim)
-        hb2 = npu_matmul(dev, xb, npu_w["w3"][l], hidden_dim)
+        xb_2d = xb.reshape(1, -1)
+        hb = ctx["ffn_up"].run(xb_2d, 1, npu_w["w1"][l]).ravel()
+        hb2 = ctx["ffn_up"].run(xb_2d, 1, npu_w["w3"][l]).ravel()
 
-        # SwiGLU
-        hb = hb * (1.0 / (1.0 + np.exp(-hb))) * hb2
+        # SwiGLU: silu(hb) * hb2
+        hb *= 1.0 / (1.0 + np.exp(-hb))
+        hb *= hb2
 
-        xb = npu_matmul(dev, hb, npu_w["w2"][l], dim)
+        xb = ctx["ffn_down"].run(hb.reshape(1, -1), 1, npu_w["w2"][l]).ravel()
 
         # Residual
-        x = x + xb
+        x += xb
 
     # Final RMSNorm
     x = rmsnorm(x, w["rms_final_weight"])
 
     # Classifier
-    logits = npu_matmul(dev, x, npu_w["wcls"], cfg["vocab_size"])
+    logits = ctx["cls"].run(x.reshape(1, -1), 1, npu_w["wcls"]).ravel()
 
     return logits
 
@@ -308,7 +307,6 @@ class Tokenizer:
         self.vocab_scores = []
         self.sorted_vocab = None
         self.max_token_length = 0
-        # Single-byte pieces
         self.byte_pieces = [bytes([i]) for i in range(256)]
 
         with open(path, "rb") as f:
@@ -327,7 +325,6 @@ class Tokenizer:
             )
 
     def _str_lookup(self, s):
-        """Binary search for exact string match in sorted vocab."""
         self._ensure_sorted()
         lo, hi = 0, len(self.sorted_vocab)
         while lo < hi:
@@ -342,10 +339,8 @@ class Tokenizer:
 
     def decode(self, prev_token, token):
         piece = self.vocab[token]
-        # After BOS (1), strip leading whitespace
         if prev_token == 1 and piece and piece[0] == " ":
             piece = piece[1:]
-        # Handle raw byte tokens like <0x0A>
         if piece.startswith("<0x") and piece.endswith(">") and len(piece) == 6:
             try:
                 byte_val = int(piece[3:5], 16)
@@ -360,28 +355,22 @@ class Tokenizer:
         if bos:
             tokens.append(1)
 
-        # Add dummy prefix (sentencepiece convention)
         if text:
             dummy = self._str_lookup(" ")
             if dummy != -1:
                 tokens.append(dummy)
 
-        # Process UTF-8 bytes, building up codepoints
         buf = ""
         for ch in text:
             buf += ch
-            # If next char would be a continuation, keep buffering
-            # In Python strings are already Unicode, so each char is a codepoint
             tok_id = self._str_lookup(buf)
             if tok_id != -1:
                 tokens.append(tok_id)
             else:
-                # Byte fallback: encode each UTF-8 byte
                 for b in buf.encode("utf-8"):
                     tokens.append(b + 3)
             buf = ""
 
-        # BPE merges
         while True:
             best_score = -1e10
             best_id = -1
@@ -405,7 +394,6 @@ class Tokenizer:
 
 
 def safe_print(piece):
-    """Print a token piece, skipping non-printable control characters."""
     if not piece:
         return
     for ch in piece:
@@ -425,7 +413,6 @@ class Sampler:
         self.rng_state = seed if seed > 0 else int(time.time())
 
     def _random_u32(self):
-        # xorshift64*
         s = self.rng_state & 0xFFFFFFFFFFFFFFFF
         s ^= (s >> 12) & 0xFFFFFFFFFFFFFFFF
         s ^= (s << 25) & 0xFFFFFFFFFFFFFFFF
@@ -445,7 +432,6 @@ class Sampler:
         coin = self._random_f32()
 
         if self.topp <= 0 or self.topp >= 1:
-            # Multinomial sampling
             cdf = 0.0
             for i in range(self.vocab_size):
                 cdf += probs[i]
@@ -453,7 +439,6 @@ class Sampler:
                     return i
             return self.vocab_size - 1
         else:
-            # Top-p (nucleus) sampling
             cutoff = (1.0 - self.topp) / (self.vocab_size - 1)
             indices = np.where(probs >= cutoff)[0]
             filtered_probs = probs[indices]
@@ -462,9 +447,8 @@ class Sampler:
             sorted_indices = indices[order]
 
             cumsum = np.cumsum(sorted_probs)
-            # Find cutoff index
             mask = cumsum <= self.topp
-            last_idx = np.sum(mask)  # include one past threshold
+            last_idx = np.sum(mask)
 
             r = coin * cumsum[min(last_idx, len(cumsum) - 1)]
             cdf = 0.0
@@ -478,35 +462,56 @@ class Sampler:
 
 
 # ---------------------------------------------------------------------------
+# Run state
+# ---------------------------------------------------------------------------
+
+def make_state(cfg):
+    """Allocate KV caches and pre-compute RoPE tables."""
+    dim = cfg["dim"]
+    n_heads = cfg["n_heads"]
+    n_kv_heads = cfg["n_kv_heads"]
+    kv_dim = (dim * n_kv_heads) // n_heads
+    head_size = dim // n_heads
+    seq_len = cfg["seq_len"]
+
+    # Pre-compute RoPE cos/sin tables [seq_len, head_size // 2]
+    freqs = np.arange(0, head_size, 2, dtype=np.float32)
+    freqs = 1.0 / (10000.0 ** (freqs / head_size))
+    positions = np.arange(seq_len, dtype=np.float32)
+    angles = np.outer(positions, freqs)  # [seq_len, head_size // 2]
+
+    return {
+        "key_cache": np.zeros((cfg["n_layers"], seq_len, kv_dim), dtype=np.float32),
+        "value_cache": np.zeros((cfg["n_layers"], seq_len, kv_dim), dtype=np.float32),
+        "rope_cos": np.cos(angles).astype(np.float32),
+        "rope_sin": np.sin(angles).astype(np.float32),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Generation loop
 # ---------------------------------------------------------------------------
 
-def generate(dev, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
+def generate(ctx, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
     tokens = tokenizer.encode(prompt or "", bos=True, eos=False)
     if not tokens:
         print("error: expected at least 1 prompt token", file=sys.stderr)
         return
 
-    kv_dim = (cfg["dim"] * cfg["n_kv_heads"]) // cfg["n_heads"]
-    state = {
-        "key_cache": np.zeros((cfg["n_layers"], cfg["seq_len"], kv_dim), dtype=np.float32),
-        "value_cache": np.zeros((cfg["n_layers"], cfg["seq_len"], kv_dim), dtype=np.float32),
-    }
+    state = make_state(cfg)
 
     token = tokens[0]
     start = None
     total_matmul_us = 0
-    total_matmul_n = 0
     timed_tokens = 0
 
     for pos in range(steps):
         t0 = time.monotonic()
-        logits = forward(dev, cfg, w, npu_w, state, token, pos)
+        logits = forward(ctx, cfg, w, npu_w, state, token, pos)
         t1 = time.monotonic()
 
         if start is not None:
             total_matmul_us += int((t1 - t0) * 1e6)
-            total_matmul_n += 1
             timed_tokens += 1
 
         if pos < len(tokens) - 1:
@@ -539,12 +544,8 @@ def generate(dev, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
 # Chat loop
 # ---------------------------------------------------------------------------
 
-def chat(dev, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, steps):
-    kv_dim = (cfg["dim"] * cfg["n_kv_heads"]) // cfg["n_heads"]
-    state = {
-        "key_cache": np.zeros((cfg["n_layers"], cfg["seq_len"], kv_dim), dtype=np.float32),
-        "value_cache": np.zeros((cfg["n_layers"], cfg["seq_len"], kv_dim), dtype=np.float32),
-    }
+def chat(ctx, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, steps):
+    state = make_state(cfg)
 
     user_turn = True
     prompt_tokens = []
@@ -584,7 +585,7 @@ def chat(dev, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, 
         if token == 2:
             user_turn = True
 
-        logits = forward(dev, cfg, w, npu_w, state, token, pos)
+        logits = forward(ctx, cfg, w, npu_w, state, token, pos)
         next_token = sampler.sample(logits)
         pos += 1
 
@@ -635,20 +636,20 @@ def main():
     # Sampler
     sampler = Sampler(cfg["vocab_size"], args.temperature, args.topp, args.seed)
 
-    # Open NPU and prepare weights
+    # Open NPU, prepare weights, create matmul contexts
     with Device() as dev:
         print(f"model: dim={cfg['dim']}, layers={cfg['n_layers']}, "
               f"heads={cfg['n_heads']}, vocab={cfg['vocab_size']}", file=sys.stderr)
-        npu_w = prepare_npu_weights(dev, cfg, w)
+        npu_w, ctx = prepare_npu(dev, cfg, w)
 
         try:
             if args.mode == "generate":
-                generate(dev, cfg, w, npu_w, tokenizer, sampler, args.prompt, args.steps)
+                generate(ctx, cfg, w, npu_w, tokenizer, sampler, args.prompt, args.steps)
             else:
-                chat(dev, cfg, w, npu_w, tokenizer, sampler,
+                chat(ctx, cfg, w, npu_w, tokenizer, sampler,
                      args.prompt, args.system_prompt, args.steps)
         finally:
-            free_npu_weights(dev, npu_w)
+            free_npu(dev, npu_w, ctx)
 
 
 if __name__ == "__main__":

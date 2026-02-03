@@ -21,6 +21,7 @@ from .device import Device, Buffer, MEM_DEFAULT, MEM_TASK
 from .layout import feature_index, weight_index_fp16, weight_index_int8
 from .regcmd import pad_m, REGCMD_COUNT, REGCMD_COUNT_PPU
 from .compute import (
+    MatmulContext,
     matmul_f32,
     matmul_fp16,
     matmul_int8,
@@ -34,6 +35,7 @@ __all__ = [
     "Device", "Buffer", "MEM_DEFAULT", "MEM_TASK",
     "feature_index", "weight_index_fp16", "weight_index_int8",
     "pad_m",
+    "MatmulContext",
     "matmul_f32", "matmul_fp16", "matmul_int8",
     "prepare_weights_fp16",
     "conv2d_f32", "prepare_conv2d_weights_fp16",
