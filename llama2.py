@@ -28,12 +28,17 @@
 
 Adapted from Andrej Karpathy's llama2.c, ported to use the rknpu Python driver.
 
+Uses a JIT execution plan (CapturedJit) that pre-compiles CPU kernels (rmsnorm,
+rope, attention, silu, etc.) and pre-bakes NPU register commands, replaying the
+forward pass with minimal Python overhead per token.
+
 Usage::
 
     python llama2.py stories15M.bin -z tokenizer.bin -i "Once upon a time"
     python llama2.py stories110M.bin -z tokenizer.bin -n 128 -t 0.8
 """
 import argparse
+import ctypes
 import math
 import mmap
 import struct
@@ -44,6 +49,16 @@ import numpy as np
 
 from rknpu import Device
 from rknpu.compute import MatmulContext, prepare_weights_fp16
+from rknpu.compiler import (
+    KERNEL_EMBEDDING_COPY,
+    KERNEL_RMSNORM,
+    KERNEL_ROPE,
+    KERNEL_KV_CACHE_STORE,
+    KERNEL_ATTENTION,
+    KERNEL_SILU_MUL,
+    KERNEL_RESIDUAL_ADD,
+)
+from rknpu.jit import CPURunner, NPURunner, ExecItem, CapturedJit
 
 
 # ---------------------------------------------------------------------------
@@ -176,12 +191,16 @@ def free_npu(dev, npu_w, ctx):
 
 
 # ---------------------------------------------------------------------------
-# Transformer blocks (numpy-vectorized)
+# Helpers
 # ---------------------------------------------------------------------------
 
-def rmsnorm(x, weight):
-    ss = np.dot(x, x) / x.shape[0] + 1e-5
-    return weight * (x * (1.0 / math.sqrt(ss)))
+_FP = ctypes.POINTER(ctypes.c_float)
+_I = ctypes.c_int
+
+
+def _fptr(arr):
+    """Get a ctypes float pointer from a contiguous numpy float32 array."""
+    return arr.ctypes.data_as(_FP)
 
 
 def softmax(x):
@@ -191,8 +210,203 @@ def softmax(x):
 
 
 # ---------------------------------------------------------------------------
-# Forward pass
+# JIT forward pass builder
 # ---------------------------------------------------------------------------
+
+def make_forward_jit(dev, cfg, w, npu_w, ctx, state):
+    """Build a CapturedJit for the forward pass.
+
+    Pre-allocates all intermediate numpy buffers and compiles the execution
+    plan as a list of ExecItems.  The returned CapturedJit replays the plan
+    with ``jit(token=token, pos=pos)`` and returns the logits array.
+    """
+    dim = cfg["dim"]
+    n_heads = cfg["n_heads"]
+    n_kv_heads = cfg["n_kv_heads"]
+    kv_dim = (dim * n_kv_heads) // n_heads
+    kv_mul = n_heads // n_kv_heads
+    hidden_dim = cfg["hidden_dim"]
+    head_size = dim // n_heads
+    seq_len = cfg["seq_len"]
+    n_layers = cfg["n_layers"]
+    vocab_size = cfg["vocab_size"]
+
+    key_cache = state["key_cache"]
+    value_cache = state["value_cache"]
+    rope_cos = state["rope_cos"]
+    rope_sin = state["rope_sin"]
+
+    # Pre-allocate ALL intermediate buffers (persistent across calls)
+    x = np.zeros(dim, dtype=np.float32)
+    xb = np.zeros(dim, dtype=np.float32)
+    xb2 = np.zeros(dim, dtype=np.float32)
+    q = np.zeros(dim, dtype=np.float32)
+    k = np.zeros(kv_dim, dtype=np.float32)
+    v = np.zeros(kv_dim, dtype=np.float32)
+    hb = np.zeros(hidden_dim, dtype=np.float32)
+    hb2 = np.zeros(hidden_dim, dtype=np.float32)
+    att_out = np.zeros(dim, dtype=np.float32)
+    logits = np.zeros(vocab_size, dtype=np.float32)
+    scratch = np.zeros(seq_len, dtype=np.float32)
+
+    # 2D views for NPU matmul input/output
+    xb_2d = xb.reshape(1, -1)
+    q_2d = q.reshape(1, -1)
+    k_2d = k.reshape(1, -1)
+    v_2d = v.reshape(1, -1)
+    att_out_2d = att_out.reshape(1, -1)
+    xb2_2d = xb2.reshape(1, -1)
+    hb_2d = hb.reshape(1, -1)
+    hb2_2d = hb2.reshape(1, -1)
+    logits_2d = logits.reshape(1, -1)
+
+    # ctypes pointers to persistent buffers
+    x_ptr = _fptr(x)
+    xb_ptr = _fptr(xb)
+    xb2_ptr = _fptr(xb2)
+    q_ptr = _fptr(q)
+    k_ptr = _fptr(k)
+    v_ptr = _fptr(v)
+    hb_ptr = _fptr(hb)
+    hb2_ptr = _fptr(hb2)
+    att_out_ptr = _fptr(att_out)
+    scratch_ptr = _fptr(scratch)
+    embed_ptr = _fptr(w["token_embedding_table"])
+    rms_final_ptr = _fptr(w["rms_final_weight"])
+    kc_ptr = _fptr(key_cache)
+    vc_ptr = _fptr(value_cache)
+    cos_ptr = _fptr(rope_cos)
+    sin_ptr = _fptr(rope_sin)
+
+    jit_cache = []
+
+    # --- Embedding: x = token_embedding_table[token] ---
+    class EmbeddingRunner(CPURunner):
+        def __call__(self, var_vals):
+            KERNEL_EMBEDDING_COPY(x_ptr, embed_ptr,
+                                  _I(var_vals["token"]), _I(dim))
+
+    jit_cache.append(ExecItem(EmbeddingRunner("embedding", None, ())))
+
+    for l in range(n_layers):
+        rms_att_ptr = _fptr(w["rms_att_weight"][l])
+        rms_ffn_ptr = _fptr(w["rms_ffn_weight"][l])
+
+        # --- Attention RMSNorm: xb = rmsnorm(x, rms_att_weight[l]) ---
+        jit_cache.append(ExecItem(CPURunner(
+            f"rmsnorm_att_{l}", KERNEL_RMSNORM,
+            (xb_ptr, x_ptr, rms_att_ptr, _I(dim)),
+        )))
+
+        # --- Q matmul: q = xb @ wq[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_q_{l}", ctx["qo"], npu_w["wq"][l], xb_2d, q_2d,
+        )))
+
+        # --- K matmul: k = xb @ wk[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_k_{l}", ctx["kv"], npu_w["wk"][l], xb_2d, k_2d,
+        )))
+
+        # --- V matmul: v = xb @ wv[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_v_{l}", ctx["kv"], npu_w["wv"][l], xb_2d, v_2d,
+        )))
+
+        # --- RoPE + KV cache store + Attention ---
+        _l = l  # capture layer index
+
+        class RopeKVAttnRunner(CPURunner):
+            def __init__(self, layer):
+                super().__init__(f"rope_kv_attn_{layer}", None, ())
+                self.layer = layer
+
+            def __call__(self, var_vals):
+                pos = var_vals["pos"]
+                # RoPE
+                KERNEL_ROPE(q_ptr, k_ptr, cos_ptr, sin_ptr,
+                            _I(pos), _I(n_heads), _I(n_kv_heads),
+                            _I(head_size))
+                # KV cache store
+                KERNEL_KV_CACHE_STORE(kc_ptr, vc_ptr, k_ptr, v_ptr,
+                                      _I(pos), _I(kv_dim), _I(seq_len),
+                                      _I(self.layer))
+                # Attention
+                KERNEL_ATTENTION(att_out_ptr, scratch_ptr, q_ptr,
+                                 kc_ptr, vc_ptr,
+                                 _I(pos), _I(n_heads), _I(n_kv_heads),
+                                 _I(head_size), _I(kv_mul), _I(seq_len),
+                                 _I(kv_dim), _I(self.layer))
+
+        jit_cache.append(ExecItem(RopeKVAttnRunner(_l)))
+
+        # --- Output projection: xb2 = att_out @ wo[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_o_{l}", ctx["qo"], npu_w["wo"][l], att_out_2d, xb2_2d,
+        )))
+
+        # --- Residual: x += xb2 ---
+        jit_cache.append(ExecItem(CPURunner(
+            f"residual_att_{l}", KERNEL_RESIDUAL_ADD,
+            (x_ptr, xb2_ptr, _I(dim)),
+        )))
+
+        # --- FFN RMSNorm: xb = rmsnorm(x, rms_ffn_weight[l]) ---
+        jit_cache.append(ExecItem(CPURunner(
+            f"rmsnorm_ffn_{l}", KERNEL_RMSNORM,
+            (xb_ptr, x_ptr, rms_ffn_ptr, _I(dim)),
+        )))
+
+        # --- FFN w1: hb = xb @ w1[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_w1_{l}", ctx["ffn_up"], npu_w["w1"][l], xb_2d, hb_2d,
+        )))
+
+        # --- FFN w3: hb2 = xb @ w3[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_w3_{l}", ctx["ffn_up"], npu_w["w3"][l], xb_2d, hb2_2d,
+        )))
+
+        # --- SiLU + multiply: hb = silu(hb) * hb2 ---
+        jit_cache.append(ExecItem(CPURunner(
+            f"silu_mul_{l}", KERNEL_SILU_MUL,
+            (hb_ptr, hb2_ptr, _I(hidden_dim)),
+        )))
+
+        # --- FFN w2: xb = hb @ w2[l] ---
+        jit_cache.append(ExecItem(NPURunner(
+            f"matmul_w2_{l}", ctx["ffn_down"], npu_w["w2"][l], hb_2d, xb_2d,
+        )))
+
+        # --- Residual: x += xb ---
+        jit_cache.append(ExecItem(CPURunner(
+            f"residual_ffn_{l}", KERNEL_RESIDUAL_ADD,
+            (x_ptr, xb_ptr, _I(dim)),
+        )))
+
+    # --- Final RMSNorm ---
+    # Output goes into xb, which is the input for the classifier matmul
+    jit_cache.append(ExecItem(CPURunner(
+        "rmsnorm_final", KERNEL_RMSNORM,
+        (xb_ptr, x_ptr, rms_final_ptr, _I(dim)),
+    )))
+
+    # --- Classifier: logits = xb @ wcls ---
+    jit_cache.append(ExecItem(NPURunner(
+        "matmul_cls", ctx["cls"], npu_w["wcls"], xb_2d, logits_2d,
+    )))
+
+    return CapturedJit(jit_cache, logits)
+
+
+# ---------------------------------------------------------------------------
+# Legacy forward pass (kept for reference / fallback)
+# ---------------------------------------------------------------------------
+
+def rmsnorm(x, weight):
+    ss = np.dot(x, x) / x.shape[0] + 1e-5
+    return weight * (x * (1.0 / math.sqrt(ss)))
+
 
 def forward(ctx, cfg, w, npu_w, state, token, pos):
     dim = cfg["dim"]
@@ -499,6 +713,184 @@ def generate(ctx, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
         return
 
     state = make_state(cfg)
+    jit = make_forward_jit(dev=None, cfg=cfg, w=w, npu_w=npu_w, ctx=ctx, state=state)
+    sys.stderr.write("jit: execution plan compiled\n")
+
+    token = tokens[0]
+    start = None
+    total_matmul_us = 0
+    timed_tokens = 0
+
+    for pos in range(steps):
+        t0 = time.monotonic()
+        logits = jit(token=token, pos=pos)
+        t1 = time.monotonic()
+
+        if start is not None:
+            total_matmul_us += int((t1 - t0) * 1e6)
+            timed_tokens += 1
+
+        if pos < len(tokens) - 1:
+            next_token = tokens[pos + 1]
+        else:
+            next_token = sampler.sample(logits)
+
+        if next_token == 1:
+            break
+
+        piece = tokenizer.decode(token, next_token)
+        safe_print(piece)
+        sys.stdout.flush()
+        token = next_token
+
+        if start is None:
+            start = time.time()
+
+    print()
+
+    if timed_tokens > 0:
+        elapsed = time.time() - start
+        tok_s = timed_tokens / elapsed
+        ms_per_tok = total_matmul_us / 1000.0 / timed_tokens
+        print(f"achieved tok/s: {tok_s:.2f}", file=sys.stderr)
+        print(f"forward: {ms_per_tok:.1f} ms/tok", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Chat loop
+# ---------------------------------------------------------------------------
+
+def chat(ctx, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, steps):
+    state = make_state(cfg)
+    jit = make_forward_jit(dev=None, cfg=cfg, w=w, npu_w=npu_w, ctx=ctx, state=state)
+    sys.stderr.write("jit: execution plan compiled\n")
+
+    user_turn = True
+    prompt_tokens = []
+    user_idx = 0
+    pos = 0
+    token = 0
+    next_token = 0
+
+    while pos < steps:
+        if user_turn:
+            if pos == 0:
+                if cli_system_prompt is not None:
+                    system_prompt = cli_system_prompt
+                else:
+                    system_prompt = input("Enter system prompt (optional): ")
+            if pos == 0 and cli_prompt is not None:
+                user_prompt = cli_prompt
+            else:
+                user_prompt = input("User: ")
+
+            if pos == 0 and system_prompt:
+                rendered = f"[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{user_prompt} [/INST]"
+            else:
+                rendered = f"[INST] {user_prompt} [/INST]"
+
+            prompt_tokens = tokenizer.encode(rendered, bos=True, eos=False)
+            user_idx = 0
+            user_turn = False
+            print("Assistant: ", end="", flush=True)
+
+        if user_idx < len(prompt_tokens):
+            token = prompt_tokens[user_idx]
+            user_idx += 1
+        else:
+            token = next_token
+
+        if token == 2:
+            user_turn = True
+
+        logits = jit(token=token, pos=pos)
+        next_token = sampler.sample(logits)
+        pos += 1
+
+        if user_idx >= len(prompt_tokens) and next_token != 2:
+            piece = tokenizer.decode(token, next_token)
+            safe_print(piece)
+            sys.stdout.flush()
+
+        if next_token == 2:
+            print()
+
+    print()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Llama-2 inference on RK3588 NPU")
+    parser.add_argument("checkpoint", help="Path to model .bin checkpoint")
+    parser.add_argument("-z", "--tokenizer", default="tokenizer.bin",
+                        help="Path to tokenizer.bin (default: tokenizer.bin)")
+    parser.add_argument("-t", "--temperature", type=float, default=1.0)
+    parser.add_argument("-p", "--topp", type=float, default=0.9)
+    parser.add_argument("-s", "--seed", type=int, default=0)
+    parser.add_argument("-n", "--steps", type=int, default=256)
+    parser.add_argument("-i", "--prompt", type=str, default=None)
+    parser.add_argument("-m", "--mode", choices=["generate", "chat"], default="generate")
+    parser.add_argument("-y", "--system-prompt", type=str, default=None)
+    parser.add_argument("--legacy", action="store_true",
+                        help="Use legacy numpy forward pass instead of JIT")
+    args = parser.parse_args()
+
+    if args.temperature < 0:
+        args.temperature = 0.0
+    if args.topp < 0 or args.topp > 1:
+        args.topp = 0.9
+
+    # Load model
+    cfg, weights_data, shared_weights, mm = read_checkpoint(args.checkpoint)
+    w = map_weights(cfg, weights_data, shared_weights)
+
+    if args.steps <= 0 or args.steps > cfg["seq_len"]:
+        args.steps = cfg["seq_len"]
+
+    # Load tokenizer
+    tokenizer = Tokenizer(args.tokenizer, cfg["vocab_size"])
+
+    # Sampler
+    sampler = Sampler(cfg["vocab_size"], args.temperature, args.topp, args.seed)
+
+    # Open NPU, prepare weights, create matmul contexts
+    with Device() as dev:
+        print(f"model: dim={cfg['dim']}, layers={cfg['n_layers']}, "
+              f"heads={cfg['n_heads']}, vocab={cfg['vocab_size']}", file=sys.stderr)
+        npu_w, ctx = prepare_npu(dev, cfg, w)
+
+        try:
+            if args.legacy:
+                # Legacy path: use original numpy forward pass
+                if args.mode == "generate":
+                    _generate_legacy(ctx, cfg, w, npu_w, tokenizer, sampler,
+                                     args.prompt, args.steps)
+                else:
+                    _chat_legacy(ctx, cfg, w, npu_w, tokenizer, sampler,
+                                 args.prompt, args.system_prompt, args.steps)
+            else:
+                if args.mode == "generate":
+                    generate(ctx, cfg, w, npu_w, tokenizer, sampler,
+                             args.prompt, args.steps)
+                else:
+                    chat(ctx, cfg, w, npu_w, tokenizer, sampler,
+                         args.prompt, args.system_prompt, args.steps)
+        finally:
+            free_npu(dev, npu_w, ctx)
+
+
+# Legacy wrappers (delegate to original forward())
+
+def _generate_legacy(ctx, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
+    tokens = tokenizer.encode(prompt or "", bos=True, eos=False)
+    if not tokens:
+        print("error: expected at least 1 prompt token", file=sys.stderr)
+        return
+
+    state = make_state(cfg)
 
     token = tokens[0]
     start = None
@@ -540,11 +932,7 @@ def generate(ctx, cfg, w, npu_w, tokenizer, sampler, prompt, steps):
         print(f"forward: {ms_per_tok:.1f} ms/tok", file=sys.stderr)
 
 
-# ---------------------------------------------------------------------------
-# Chat loop
-# ---------------------------------------------------------------------------
-
-def chat(ctx, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, steps):
+def _chat_legacy(ctx, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, steps):
     state = make_state(cfg)
 
     user_turn = True
@@ -598,58 +986,6 @@ def chat(ctx, cfg, w, npu_w, tokenizer, sampler, cli_prompt, cli_system_prompt, 
             print()
 
     print()
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-def main():
-    parser = argparse.ArgumentParser(description="Llama-2 inference on RK3588 NPU")
-    parser.add_argument("checkpoint", help="Path to model .bin checkpoint")
-    parser.add_argument("-z", "--tokenizer", default="tokenizer.bin",
-                        help="Path to tokenizer.bin (default: tokenizer.bin)")
-    parser.add_argument("-t", "--temperature", type=float, default=1.0)
-    parser.add_argument("-p", "--topp", type=float, default=0.9)
-    parser.add_argument("-s", "--seed", type=int, default=0)
-    parser.add_argument("-n", "--steps", type=int, default=256)
-    parser.add_argument("-i", "--prompt", type=str, default=None)
-    parser.add_argument("-m", "--mode", choices=["generate", "chat"], default="generate")
-    parser.add_argument("-y", "--system-prompt", type=str, default=None)
-    args = parser.parse_args()
-
-    if args.temperature < 0:
-        args.temperature = 0.0
-    if args.topp < 0 or args.topp > 1:
-        args.topp = 0.9
-
-    # Load model
-    cfg, weights_data, shared_weights, mm = read_checkpoint(args.checkpoint)
-    w = map_weights(cfg, weights_data, shared_weights)
-
-    if args.steps <= 0 or args.steps > cfg["seq_len"]:
-        args.steps = cfg["seq_len"]
-
-    # Load tokenizer
-    tokenizer = Tokenizer(args.tokenizer, cfg["vocab_size"])
-
-    # Sampler
-    sampler = Sampler(cfg["vocab_size"], args.temperature, args.topp, args.seed)
-
-    # Open NPU, prepare weights, create matmul contexts
-    with Device() as dev:
-        print(f"model: dim={cfg['dim']}, layers={cfg['n_layers']}, "
-              f"heads={cfg['n_heads']}, vocab={cfg['vocab_size']}", file=sys.stderr)
-        npu_w, ctx = prepare_npu(dev, cfg, w)
-
-        try:
-            if args.mode == "generate":
-                generate(ctx, cfg, w, npu_w, tokenizer, sampler, args.prompt, args.steps)
-            else:
-                chat(ctx, cfg, w, npu_w, tokenizer, sampler,
-                     args.prompt, args.system_prompt, args.steps)
-        finally:
-            free_npu(dev, npu_w, ctx)
 
 
 if __name__ == "__main__":

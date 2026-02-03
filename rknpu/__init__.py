@@ -30,6 +30,7 @@ from .compute import (
     prepare_conv2d_weights_fp16,
     pool_f32,
 )
+from .jit import CapturedJit, CPURunner, NPURunner, ExecItem
 
 __all__ = [
     "Device", "Buffer", "MEM_DEFAULT", "MEM_TASK",
@@ -40,4 +41,5 @@ __all__ = [
     "prepare_weights_fp16",
     "conv2d_f32", "prepare_conv2d_weights_fp16",
     "pool_f32",
+    "CapturedJit", "CPURunner", "NPURunner", "ExecItem",
 ]
