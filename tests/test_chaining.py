@@ -1,20 +1,20 @@
+#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Test NPU PC task chaining with progressive matmul subgraphs.
+"""PC task chaining primitive tests (moved from root test_chaining.py).
 
 Each test allocates DMA buffers, builds regcmd blobs directly, creates
 multiple RknpuTask structs (one per chained task), chains them via
 patch_pc_chain, submits once with num_tasks=N, and compares output to
 numpy reference.
-
-Key insight from kernel driver analysis: the kernel writes
-subcore_task[core].task_number to the hardware's PC_TASK_CONTROL register.
-With task_number=1, the hardware only executes one task regardless of PC
-chain links. For chaining, we need task_number=N AND N task structs.
 """
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
 import ctypes
 import numpy as np
 
-from rknpu.device import Device, RknpuTask, MEM_TASK
+from rknpu.device import RknpuTask, MEM_TASK
 from rknpu.regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT,
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
@@ -23,26 +23,19 @@ from rknpu.regcmd import (
 from rknpu.layout import feature_index, weight_index_fp16
 from rknpu.compute import align_up
 
+from tests.conftest import get_device
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-TASK_SIZE = ctypes.sizeof(RknpuTask)  # 40 bytes
-REGCMD_BYTES = REGCMD_COUNT * 8       # 112 * 8 = 896 bytes per task
+TASK_SIZE = ctypes.sizeof(RknpuTask)
+REGCMD_BYTES = REGCMD_COUNT * 8
 
 
 def fill_tasks(task_buf, regcmd_dma_addrs):
-    """Write N CNA+DPU task structs into task_buf.
-
-    Parameters
-    ----------
-    task_buf : Buffer
-        DMA buffer allocated with MEM_TASK, at least
-        len(regcmd_dma_addrs) * sizeof(RknpuTask) bytes.
-    regcmd_dma_addrs : list of int
-        DMA address of each task's regcmd blob.
-    """
+    """Write N CNA+DPU task structs into task_buf."""
     for i, addr in enumerate(regcmd_dma_addrs):
         t = RknpuTask()
         t.enable_mask = TASK_ENABLE_MASK
@@ -54,14 +47,10 @@ def fill_tasks(task_buf, regcmd_dma_addrs):
 
 
 def scatter_tile(buf, offset, A_tile, K, K_aligned):
-    """Scatter one FP32 M-tile into NPU FP16 feature layout at buf+offset.
-
-    A_tile : numpy float32 array, shape [M_tile, K]
-    offset : byte offset into buf's mmap
-    """
+    """Scatter one FP32 M-tile into NPU FP16 feature layout at buf+offset."""
     M = A_tile.shape[0]
     Mp = pad_m(M)
-    C2 = 8  # FP16
+    C2 = 8
 
     n_elems = Mp * K_aligned
     fp16_view = np.frombuffer(buf._mmap, dtype=np.float16,
@@ -75,12 +64,9 @@ def scatter_tile(buf, offset, A_tile, K, K_aligned):
 
 
 def gather_tile(buf, offset, M_tile, N_tile, N_aligned):
-    """Gather one output tile from NPU FP32 feature layout.
-
-    Returns numpy float32 array, shape [M_tile, N_tile].
-    """
+    """Gather one output tile from NPU FP32 feature layout."""
     Mp = pad_m(M_tile)
-    C2 = 4  # FP32
+    C2 = 4
 
     n_elems = Mp * N_aligned
     fp32_view = np.frombuffer(buf._mmap, dtype=np.float32,
@@ -105,8 +91,7 @@ def pack_weights(dev, W_f32, K, N):
     k_vals = np.arange(K, dtype=np.intp).reshape(1, K)
     dst_idx = weight_index_fp16(K_aligned, n_vals + 1, k_vals + 1)
     src_flat = W_f32.astype(np.float16).ravel()
-    # Weight layout: src is [K, N] row-major, index as k*N + n
-    src_idx = k_vals * N + n_vals  # [N, K]
+    src_idx = k_vals * N + n_vals
     dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
 
     dev.sync_to_device(buf)
@@ -130,7 +115,6 @@ def test_two_identical_chained(dev):
     W = np.random.randn(K, N).astype(np.float32)
     ref = A.astype(np.float16).astype(np.float32) @ W.astype(np.float16).astype(np.float32)
 
-    # Allocate buffers
     input_size = Mp * K_aligned * 2
     output_tile_size = Mp * N_aligned * 4
     weight_buf = pack_weights(dev, W, K, N)
@@ -141,46 +125,37 @@ def test_two_identical_chained(dev):
     task_buf = dev.alloc(TASK_SIZE * n_tasks, MEM_TASK)
 
     try:
-        # Scatter input
         scatter_tile(input_buf, 0, A, K, K_aligned)
         dev.sync_to_device(input_buf)
 
-        # Generate regcmd blob 0 -> output_buf0
         ops0 = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                              count=REGCMD_COUNT, offset=0)
         gen_matmul_fp16(ops0, M, K_aligned, N_aligned,
                         input_buf.dma_addr, weight_buf.dma_addr,
                         output_buf0.dma_addr)
 
-        # Generate regcmd blob 1 -> output_buf1
         ops1 = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                              count=REGCMD_COUNT, offset=REGCMD_BYTES)
         gen_matmul_fp16(ops1, M, K_aligned, N_aligned,
                         input_buf.dma_addr, weight_buf.dma_addr,
                         output_buf1.dma_addr)
 
-        # Chain: task 0 -> task 1
         patch_pc_chain(ops0, regcmd_buf.dma_addr + REGCMD_BYTES)
 
-        # Zero output bufs
         output_buf0.zero()
         output_buf1.zero()
 
-        # Sync everything
         dev.sync_to_device(regcmd_buf)
         dev.sync_to_device(output_buf0)
         dev.sync_to_device(output_buf1)
 
-        # Fill N task structs
         regcmd_addrs = [regcmd_buf.dma_addr + i * REGCMD_BYTES
                         for i in range(n_tasks)]
         fill_tasks(task_buf, regcmd_addrs)
         dev.sync_to_device(task_buf)
 
-        # Single submit with num_tasks=2
         dev.submit(task_buf, 0x1, num_tasks=n_tasks)
 
-        # Read results
         dev.sync_from_device(output_buf0)
         dev.sync_from_device(output_buf1)
 
@@ -211,14 +186,13 @@ def test_m_tile_chaining(dev):
     K_aligned = align_up(K, 32)
     N_aligned = align_up(N, 16)
     Mp_tile = pad_m(M_tile)
-    n_tasks = M // M_tile  # 3
+    n_tasks = M // M_tile
 
     np.random.seed(43)
     A = np.random.randn(M, K).astype(np.float32)
     W = np.random.randn(K, N).astype(np.float32)
     ref = A.astype(np.float16).astype(np.float32) @ W.astype(np.float16).astype(np.float32)
 
-    # Buffer sizes
     input_tile_bytes = Mp_tile * K_aligned * 2
     output_tile_bytes = Mp_tile * N_aligned * 4
 
@@ -229,14 +203,12 @@ def test_m_tile_chaining(dev):
     task_buf = dev.alloc(TASK_SIZE * n_tasks, MEM_TASK)
 
     try:
-        # Scatter each M-tile into its region of input_buf
         for t in range(n_tasks):
             m_start = t * M_tile
             A_tile = A[m_start:m_start + M_tile]
             scatter_tile(input_buf, t * input_tile_bytes, A_tile, K, K_aligned)
         dev.sync_to_device(input_buf)
 
-        # Generate regcmd for each tile
         for t in range(n_tasks):
             ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                                 count=REGCMD_COUNT, offset=t * REGCMD_BYTES)
@@ -245,19 +217,16 @@ def test_m_tile_chaining(dev):
             gen_matmul_fp16(ops, M_tile, K_aligned, N_aligned,
                             in_dma, weight_buf.dma_addr, out_dma)
 
-        # Chain: task 0 -> 1 -> 2 (last unchained)
         for t in range(n_tasks - 1):
             ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                                 count=REGCMD_COUNT, offset=t * REGCMD_BYTES)
             patch_pc_chain(ops, regcmd_buf.dma_addr + (t + 1) * REGCMD_BYTES)
 
-        # Zero output
         output_buf.zero()
 
         dev.sync_to_device(regcmd_buf)
         dev.sync_to_device(output_buf)
 
-        # Fill task structs and submit
         regcmd_addrs = [regcmd_buf.dma_addr + t * REGCMD_BYTES
                         for t in range(n_tasks)]
         fill_tasks(task_buf, regcmd_addrs)
@@ -267,7 +236,6 @@ def test_m_tile_chaining(dev):
 
         dev.sync_from_device(output_buf)
 
-        # Gather all tiles
         result = np.zeros((M, N), dtype=np.float32)
         for t in range(n_tasks):
             m_start = t * M_tile
@@ -295,15 +263,14 @@ def test_n_tile_chaining(dev):
     M, K, N_total, N_tile = 4, 32, 48, 16
     K_aligned = align_up(K, 32)
     Mp = pad_m(M)
-    n_tasks = N_total // N_tile  # 3
+    n_tasks = N_total // N_tile
 
     np.random.seed(44)
     A = np.random.randn(M, K).astype(np.float32)
     W = np.random.randn(K, N_total).astype(np.float32)
     ref = A.astype(np.float16).astype(np.float32) @ W.astype(np.float16).astype(np.float32)
 
-    # Each N-tile is already aligned to 16
-    N_tile_aligned = align_up(N_tile, 16)  # 16
+    N_tile_aligned = align_up(N_tile, 16)
     output_tile_bytes = Mp * N_tile_aligned * 4
     input_bytes = Mp * K_aligned * 2
 
@@ -314,11 +281,9 @@ def test_n_tile_chaining(dev):
     task_buf = dev.alloc(TASK_SIZE * n_tasks, MEM_TASK)
 
     try:
-        # Scatter input (same for all N-tiles)
         scatter_tile(input_buf, 0, A, K, K_aligned)
         dev.sync_to_device(input_buf)
 
-        # Generate regcmd for each N-tile
         for t in range(n_tasks):
             ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                                 count=REGCMD_COUNT, offset=t * REGCMD_BYTES)
@@ -330,7 +295,6 @@ def test_n_tile_chaining(dev):
                             weight_buf.dma_addr + w_off,
                             out_dma)
 
-        # Chain: task 0 -> 1 -> 2
         for t in range(n_tasks - 1):
             ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                                 count=REGCMD_COUNT, offset=t * REGCMD_BYTES)
@@ -341,7 +305,6 @@ def test_n_tile_chaining(dev):
         dev.sync_to_device(regcmd_buf)
         dev.sync_to_device(output_buf)
 
-        # Fill task structs and submit
         regcmd_addrs = [regcmd_buf.dma_addr + t * REGCMD_BYTES
                         for t in range(n_tasks)]
         fill_tasks(task_buf, regcmd_addrs)
@@ -351,7 +314,6 @@ def test_n_tile_chaining(dev):
 
         dev.sync_from_device(output_buf)
 
-        # Gather from each N-tile region
         result = np.zeros((M, N_total), dtype=np.float32)
         for t in range(n_tasks):
             n_off = t * N_tile
@@ -379,12 +341,12 @@ def test_mn_tile_chaining(dev):
     M, K, N_total = 8, 32, 48
     M_tile, N_tile = 4, 16
     K_aligned = align_up(K, 32)
-    N_tile_aligned = align_up(N_tile, 16)  # 16
-    Mp_tile = pad_m(M_tile)  # 4
+    N_tile_aligned = align_up(N_tile, 16)
+    Mp_tile = pad_m(M_tile)
 
-    n_m_tiles = M // M_tile          # 2
-    n_n_tiles = N_total // N_tile    # 3
-    n_tasks = n_m_tiles * n_n_tiles  # 6
+    n_m_tiles = M // M_tile
+    n_n_tiles = N_total // N_tile
+    n_tasks = n_m_tiles * n_n_tiles
 
     np.random.seed(45)
     A = np.random.randn(M, K).astype(np.float32)
@@ -401,14 +363,12 @@ def test_mn_tile_chaining(dev):
     task_buf = dev.alloc(TASK_SIZE * n_tasks, MEM_TASK)
 
     try:
-        # Scatter each M-tile
         for mt in range(n_m_tiles):
             m_start = mt * M_tile
             A_tile = A[m_start:m_start + M_tile]
             scatter_tile(input_buf, mt * input_tile_bytes, A_tile, K, K_aligned)
         dev.sync_to_device(input_buf)
 
-        # Generate regcmds: tile order is all N-tiles for M-tile 0, then M-tile 1
         task_idx = 0
         for mt in range(n_m_tiles):
             for nt in range(n_n_tiles):
@@ -423,7 +383,6 @@ def test_mn_tile_chaining(dev):
                                 in_dma, weight_buf.dma_addr + w_off, out_dma)
                 task_idx += 1
 
-        # Chain all sequentially: 0->1->2->3->4->5 (last unchained)
         for t in range(n_tasks - 1):
             ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                                 count=REGCMD_COUNT, offset=t * REGCMD_BYTES)
@@ -434,7 +393,6 @@ def test_mn_tile_chaining(dev):
         dev.sync_to_device(regcmd_buf)
         dev.sync_to_device(output_buf)
 
-        # Fill task structs and submit
         regcmd_addrs = [regcmd_buf.dma_addr + t * REGCMD_BYTES
                         for t in range(n_tasks)]
         fill_tasks(task_buf, regcmd_addrs)
@@ -444,7 +402,6 @@ def test_mn_tile_chaining(dev):
 
         dev.sync_from_device(output_buf)
 
-        # Gather: reconstruct full [M, N_total]
         result = np.zeros((M, N_total), dtype=np.float32)
         task_idx = 0
         for mt in range(n_m_tiles):
@@ -471,8 +428,9 @@ def test_mn_tile_chaining(dev):
 # Main
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
-    dev = Device()
+def run_all():
+    """Run all chaining tests. Returns True if all pass."""
+    dev = get_device()
     tests = [
         ("Test 1: Two identical tasks chained", test_two_identical_chained),
         ("Test 2: M-tile chaining (3 tiles)", test_m_tile_chaining),
@@ -480,29 +438,22 @@ if __name__ == "__main__":
         ("Test 4: Combined M+N tile chaining (6 tiles)", test_mn_tile_chaining),
     ]
 
-    results = []
+    print("\n=== PC task chaining tests ===")
+    all_pass = True
     for name, fn in tests:
         try:
             passed, max_err = fn(dev)
             status = "PASS" if passed else "FAIL"
-            results.append((name, status, max_err))
-            print(f"{status}: {name}  (max_err={max_err:.6f})")
+            print(f"  {status}: {name}  (max_err={max_err:.6f})")
+            all_pass &= passed
         except Exception as e:
-            results.append((name, "ERROR", str(e)))
-            print(f"ERROR: {name}  ({e})")
-
-    dev.close()
-
-    print("\n--- Summary ---")
-    all_pass = True
-    for name, status, info in results:
-        if status == "PASS":
-            print(f"  {status}: {name}  (max_err={info:.6f})")
-        else:
-            print(f"  {status}: {name}  ({info})")
+            print(f"  ERROR: {name}  ({e})")
             all_pass = False
 
-    if all_pass:
-        print("\nAll tests passed!")
-    else:
-        print("\nSome tests failed.")
+    print()
+    print("chaining: ALL PASSED" if all_pass else "chaining: SOME FAILED")
+    return all_pass
+
+
+if __name__ == "__main__":
+    sys.exit(0 if run_all() else 1)
