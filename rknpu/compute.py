@@ -1,0 +1,649 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Layer 2: High-level compute operations for the RK3588 NPU.
+
+Provides ready-to-use matmul, conv2d, and pooling that handle multi-core
+dispatch, N-tiling, data layout conversion, and FP32 <-> FP16 conversion.
+
+Ported from rknpu (GPL-3.0, Jasbir Matharu <jasjnuk@gmail.com>).
+"""
+from dataclasses import dataclass
+
+import ctypes
+import numpy as np
+
+from .device import (
+    RknpuTask, MEM_TASK,
+)
+from .regcmd import (
+    REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
+    TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
+    TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
+    NPU_MAX_N_PER_SUBMIT, PREC_FLOAT16,
+    gen_matmul_fp16, gen_matmul_int8,
+    gen_conv_fp16, gen_pool,
+    pad_m,
+)
+from .layout import feature_index, weight_index_fp16, weight_index_int8
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def align_up(val, align):
+    return ((val + align - 1) // align) * align
+
+
+@dataclass
+class Segment:
+    """A work segment for multi-core N-tiling."""
+    n_offset: int   # column offset into weight/kernel dimension
+    n_size: int     # number of columns
+    core: int       # which core (0, 1, 2)
+
+
+def compute_segments(N, core_mask, n_align):
+    """Split *N* across active cores with N-tiling for large slices."""
+    cores = [i for i in range(3) if core_mask & (1 << i)]
+    if not cores:
+        return []
+
+    per_core = (N // len(cores) // n_align) * n_align
+    if per_core == 0:
+        per_core = n_align
+
+    segments = []
+    offset = 0
+    for idx, core in enumerate(cores):
+        remaining = N - offset
+        n = remaining if idx == len(cores) - 1 else min(per_core, remaining)
+        if n <= 0:
+            break
+        tile_offset = 0
+        while tile_offset < n:
+            tile_n = min(NPU_MAX_N_PER_SUBMIT, n - tile_offset)
+            segments.append(Segment(offset + tile_offset, tile_n, core))
+            tile_offset += tile_n
+        offset += n
+
+    return segments
+
+
+# ---------------------------------------------------------------------------
+# Task filling
+# ---------------------------------------------------------------------------
+
+def fill_task(task_buf, regcmd_dma):
+    """Write a standard CNA+DPU task struct into *task_buf*."""
+    t = RknpuTask()
+    t.enable_mask = TASK_ENABLE_MASK
+    t.int_mask = TASK_INT_MASK
+    t.int_clear = TASK_INT_CLEAR
+    t.regcfg_amount = REGCFG_AMOUNT
+    t.regcmd_addr = regcmd_dma
+    task_buf.write_bytes(bytes(t))
+
+
+def fill_pool_task(task_buf, regcmd_dma):
+    """Write a PPU task struct into *task_buf*."""
+    t = RknpuTask()
+    t.enable_mask = TASK_PPU_ENABLE_MASK
+    t.int_mask = TASK_PPU_INT_MASK
+    t.int_clear = TASK_PPU_INT_CLEAR
+    t.regcfg_amount = REGCFG_AMOUNT_PPU
+    t.regcmd_addr = regcmd_dma
+    task_buf.write_bytes(bytes(t))
+
+
+# ---------------------------------------------------------------------------
+# Weight buffer sizing
+# ---------------------------------------------------------------------------
+
+def weight_buffer_size_fp16(K, N):
+    return align_up(K, 32) * align_up(N, 16) * 2
+
+
+def weight_buffer_size_int8(K, N):
+    return align_up(K, 64) * align_up(N, 32)
+
+
+# ---------------------------------------------------------------------------
+# Weight packing
+# ---------------------------------------------------------------------------
+
+def pack_weights_fp16(dst_buf, src_fp16, K, N):
+    """Pack FP16 weights from row-major ``[K, N]`` into NPU tiled layout.
+
+    Parameters
+    ----------
+    dst_buf : Buffer
+        Pre-allocated DMA buffer (at least ``weight_buffer_size_fp16(K, N)``).
+    src_fp16 : numpy float16 array, shape ``[K, N]``
+    """
+    K_aligned = align_up(K, 32)
+    N_aligned = align_up(N, 16)
+
+    dst = dst_buf.as_np(np.float16, count=K_aligned * N_aligned)
+    dst[:] = 0
+
+    # Vectorised scatter
+    n_vals = np.arange(N).reshape(N, 1)   # [N, 1]
+    k_vals = np.arange(K).reshape(1, K)   # [1, K]
+    dst_idx = weight_index_fp16(K_aligned, n_vals + 1, k_vals + 1)  # [N, K]
+    src_idx = k_vals * N + n_vals                                    # [N, K]
+    src_flat = src_fp16.ravel()
+    dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
+
+
+def pack_weights_int8(dst_buf, src_int8, K, N):
+    """Pack INT8 weights from row-major ``[K, N]`` into NPU tiled layout."""
+    K_aligned = align_up(K, 64)
+    N_aligned = align_up(N, 32)
+
+    dst = dst_buf.as_np(np.int8, count=K_aligned * N_aligned)
+    dst[:] = 0
+
+    n_vals = np.arange(N).reshape(N, 1)
+    k_vals = np.arange(K).reshape(1, K)
+    dst_idx = weight_index_int8(K_aligned, n_vals + 1, k_vals + 1)
+    src_idx = k_vals * N + n_vals
+    src_flat = src_int8.ravel()
+    dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
+
+
+# ---------------------------------------------------------------------------
+# Convenience: prepare weights
+# ---------------------------------------------------------------------------
+
+def prepare_weights_fp16(dev, src_fp32, K, N):
+    """Convert FP32 weights to FP16 and pack into a DMA buffer.
+
+    Parameters
+    ----------
+    dev : Device
+    src_fp32 : numpy float32 array, shape ``[K, N]``
+    K, N : int
+
+    Returns
+    -------
+    Buffer
+        Ready for use with :func:`matmul_fp16` / :func:`matmul_f32`.
+    """
+    src_fp16 = np.asarray(src_fp32, dtype=np.float32).astype(np.float16)
+    buf_size = weight_buffer_size_fp16(K, N)
+    buf = dev.alloc(buf_size)
+    pack_weights_fp16(buf, src_fp16, K, N)
+    dev.sync_to_device(buf)
+    return buf
+
+
+# ---------------------------------------------------------------------------
+# Scatter / gather helpers (numpy-vectorised layout conversion)
+# ---------------------------------------------------------------------------
+
+def _scatter_to_feature(dst_fp16, src, M, K, K_aligned, Mp, C2):
+    """Scatter row-major ``[M, K]`` into NPU feature layout ``[K/C2, Mp, 1, C2]``."""
+    dst_fp16[:] = 0
+    m_vals = np.arange(M).reshape(M, 1)   # [M, 1]
+    k_vals = np.arange(K).reshape(1, K)   # [1, K]
+    dst_idx = feature_index(K_aligned, Mp, 1, C2, k_vals + 1, m_vals + 1, 1)
+    dst_fp16[dst_idx.ravel()] = src.ravel()
+
+
+def _gather_from_feature(src, M, N_size, N_aligned, Mp, C2):
+    """Gather NPU feature layout ``[N/C2, Mp, 1, C2]`` to row-major ``[M, N_size]``."""
+    m_vals = np.arange(M).reshape(M, 1)
+    n_vals = np.arange(N_size).reshape(1, N_size)
+    src_idx = feature_index(N_aligned, Mp, 1, C2, n_vals + 1, m_vals + 1, 1)
+    return src[src_idx.ravel()].reshape(M, N_size)
+
+
+# ---------------------------------------------------------------------------
+# matmul_fp16
+# ---------------------------------------------------------------------------
+
+def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7):
+    """FP16 x FP16 -> FP32 matrix multiplication on the NPU.
+
+    Parameters
+    ----------
+    A_fp16 : numpy float16 array, shape ``[M, K]``
+    weights_buf : Buffer
+        Pre-packed FP16 weights.
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    K_aligned = align_up(K, 32)
+    Mp = pad_m(M)
+    C2_in = 8    # FP16 input
+    C2_out = 4   # FP32 output
+
+    segments = compute_segments(N, core_mask, 16)
+    if not segments:
+        raise ValueError("No active cores in core_mask")
+
+    max_tile_n = max(align_up(s.n_size, 16) for s in segments)
+
+    # Allocate DMA buffers
+    input_size = Mp * K_aligned * 2
+    output_size = Mp * max_tile_n * 4
+    regcmd_size = REGCMD_COUNT * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Scatter input to NPU layout
+        inp = input_buf.as_np(np.float16, count=Mp * K_aligned)
+        src = np.asarray(A_fp16, dtype=np.float16).reshape(M, K)
+        _scatter_to_feature(inp, src, M, K, K_aligned, Mp, C2_in)
+        dev.sync_to_device(input_buf)
+
+        C = np.zeros((M, N), dtype=np.float32)
+
+        for seg in segments:
+            n_aligned = align_up(seg.n_size, 16)
+
+            # Generate register commands
+            ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+            weight_offset = int(weight_index_fp16(K_aligned, seg.n_offset + 1, 1)) * 2
+            gen_matmul_fp16(
+                ops, M, K_aligned, n_aligned,
+                input_buf.dma_addr,
+                weights_buf.dma_addr + weight_offset,
+                output_buf.dma_addr,
+            )
+
+            fill_task(task_buf, regcmd_buf.dma_addr)
+            dev.sync_to_device(regcmd_buf)
+            dev.sync_to_device(task_buf)
+
+            output_buf.zero(Mp * n_aligned * 4)
+            dev.sync_to_device(output_buf)
+
+            dev.submit(task_buf, 1 << seg.core)
+
+            dev.sync_from_device(output_buf)
+            out = output_buf.as_np(np.float32, count=Mp * n_aligned)
+            tile_out = _gather_from_feature(out, M, seg.n_size, n_aligned, Mp, C2_out)
+            C[:, seg.n_offset:seg.n_offset + seg.n_size] = tile_out
+
+        return C
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# matmul_int8
+# ---------------------------------------------------------------------------
+
+def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
+    """INT8 x INT8 -> INT32 matrix multiplication on the NPU.
+
+    Parameters
+    ----------
+    A_int8 : numpy int8 array, shape ``[M, K]``
+
+    Returns
+    -------
+    numpy int32 array, shape ``[M, N]``
+    """
+    K_aligned = align_up(K, 64)
+    Mp = pad_m(M)
+    C2_in = 16
+    C2_out = 4
+
+    segments = compute_segments(N, core_mask, 32)
+    if not segments:
+        raise ValueError("No active cores in core_mask")
+
+    max_tile_n = max(align_up(s.n_size, 32) for s in segments)
+
+    input_size = Mp * K_aligned
+    output_size = Mp * max_tile_n * 4
+    regcmd_size = REGCMD_COUNT * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp = input_buf.as_np(np.int8, count=Mp * K_aligned)
+        src = np.asarray(A_int8, dtype=np.int8).reshape(M, K)
+        # Scatter: feature_index works with int8 layout (C2=16)
+        inp[:] = 0
+        m_vals = np.arange(M).reshape(M, 1)
+        k_vals = np.arange(K).reshape(1, K)
+        dst_idx = feature_index(K_aligned, Mp, 1, C2_in, k_vals + 1, m_vals + 1, 1)
+        inp[dst_idx.ravel()] = src.ravel()
+        dev.sync_to_device(input_buf)
+
+        C = np.zeros((M, N), dtype=np.int32)
+
+        for seg in segments:
+            n_aligned = align_up(seg.n_size, 32)
+
+            ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+            weight_offset = int(weight_index_int8(K_aligned, seg.n_offset + 1, 1))
+            gen_matmul_int8(
+                ops, M, K_aligned, n_aligned,
+                input_buf.dma_addr,
+                weights_buf.dma_addr + weight_offset,
+                output_buf.dma_addr,
+            )
+
+            fill_task(task_buf, regcmd_buf.dma_addr)
+            dev.sync_to_device(regcmd_buf)
+            dev.sync_to_device(task_buf)
+            output_buf.zero(Mp * n_aligned * 4)
+            dev.sync_to_device(output_buf)
+
+            dev.submit(task_buf, 1 << seg.core)
+
+            dev.sync_from_device(output_buf)
+            out = output_buf.as_np(np.int32, count=Mp * n_aligned)
+            tile_out = _gather_from_feature(out, M, seg.n_size, n_aligned, Mp, C2_out)
+            C[:, seg.n_offset:seg.n_offset + seg.n_size] = tile_out
+
+        return C
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# matmul_f32 (convenience: FP32 in/out)
+# ---------------------------------------------------------------------------
+
+def matmul_f32(dev, A, weights_buf, N, core_mask=0x7):
+    """FP32-in / FP32-out matrix multiplication.
+
+    Parameters
+    ----------
+    A : numpy float32 array, shape ``[M, K]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    A = np.asarray(A, dtype=np.float32)
+    M, K = A.shape
+    A_fp16 = A.astype(np.float16)
+    return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask)
+
+
+# ---------------------------------------------------------------------------
+# Conv2d weight packing
+# ---------------------------------------------------------------------------
+
+def conv2d_weight_buffer_size_fp16(C_in, kH, kW, N):
+    C_aligned = align_up(C_in, 32)
+    K_eff = C_aligned * kH * kW
+    return weight_buffer_size_fp16(K_eff, N)
+
+
+def pack_conv2d_weights_fp16(dst_buf, src_fp16, C_in, kH, kW, N):
+    """Pack FP16 conv2d weights ``[N, C_in, kH, kW]`` into NPU tiled layout."""
+    C_aligned = align_up(C_in, 32)
+    K_eff = C_aligned * kH * kW
+    K_aligned = align_up(K_eff, 32)
+    N_aligned = align_up(N, 16)
+
+    dst = dst_buf.as_np(np.float16, count=K_aligned * N_aligned)
+    dst[:] = 0
+
+    src = np.asarray(src_fp16, dtype=np.float16).reshape(N, C_in, kH, kW)
+
+    # Build the full scatter index arrays.
+    # CNA reads weights in [kH][kW][C] order: chan = (kh*kW + kw)*C_aligned + c
+    for n in range(N):
+        for kh in range(kH):
+            for kw_idx in range(kW):
+                for c in range(C_in):
+                    chan = (kh * kW + kw_idx) * C_aligned + c
+                    dst_idx = weight_index_fp16(K_aligned, n + 1, chan + 1)
+                    dst[dst_idx] = src[n, c, kh, kw_idx]
+
+
+def prepare_conv2d_weights_fp16(dev, src_fp32, C_in, kH, kW, N):
+    """Convert FP32 conv2d weights to FP16 and pack into a DMA buffer.
+
+    Parameters
+    ----------
+    src_fp32 : numpy float32 array, shape ``[N, C_in, kH, kW]``
+
+    Returns
+    -------
+    Buffer
+    """
+    src_fp16 = np.asarray(src_fp32, dtype=np.float32).astype(np.float16)
+    buf_size = conv2d_weight_buffer_size_fp16(C_in, kH, kW, N)
+    buf = dev.alloc(buf_size)
+    pack_conv2d_weights_fp16(buf, src_fp16, C_in, kH, kW, N)
+    dev.sync_to_device(buf)
+    return buf
+
+
+# ---------------------------------------------------------------------------
+# conv2d_f32
+# ---------------------------------------------------------------------------
+
+def conv2d_f32(dev, input_f32, H, W, C, weights_buf, N,
+               kH, kW, stride_h, stride_w, pad_h, pad_w,
+               relu=False, core_mask=0x7):
+    """FP32-in / FP32-out conv2d on the NPU.
+
+    Parameters
+    ----------
+    input_f32 : numpy float32 array, shape ``[H, W, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H_out, W_out, N]``
+    """
+    inp = np.asarray(input_f32, dtype=np.float32).reshape(H, W, C)
+
+    H_out = (H + 2 * pad_h - kH) // stride_h + 1
+    W_out = (W + 2 * pad_w - kW) // stride_w + 1
+
+    C_aligned = align_up(C, 32)
+    C2_in = 8
+    C2_out = 4
+    K_eff = C_aligned * kH * kW
+    K_eff_aligned = align_up(K_eff, 32)
+
+    is_1x1 = (kH == 1 and kW == 1 and stride_h == 1 and stride_w == 1
+              and pad_h == 0 and pad_w == 0)
+    M = H_out * W_out
+    M_padded = pad_m(M)
+
+    segments = compute_segments(N, core_mask, 16)
+    if not segments:
+        raise ValueError("No active cores in core_mask")
+
+    max_tile_n = max(align_up(s.n_size, 16) for s in segments)
+
+    input_size = K_eff_aligned * M_padded * 2
+    output_size = align_up(max_tile_n, 16) * M_padded * 4
+    regcmd_size = REGCMD_COUNT * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Scatter input into NPU feature layout
+        inp_fp16 = input_buf.as_np(np.float16, count=K_eff_aligned * M_padded)
+        inp_fp16[:] = 0
+
+        if is_1x1:
+            for h in range(H):
+                for w in range(W):
+                    m = h * W + w
+                    for c in range(C):
+                        idx = feature_index(K_eff_aligned, M_padded, 1, C2_in,
+                                            c + 1, m + 1, 1)
+                        inp_fp16[idx] = np.float16(inp[h, w, c])
+        else:
+            # Spatial conv: im2col
+            for ho in range(H_out):
+                for wo in range(W_out):
+                    m = ho * W_out + wo
+                    for kh in range(kH):
+                        for kw_idx in range(kW):
+                            hi = ho * stride_h + kh - pad_h
+                            wi = wo * stride_w + kw_idx - pad_w
+                            for c in range(C):
+                                val = np.float16(0)
+                                if 0 <= hi < H and 0 <= wi < W:
+                                    val = np.float16(inp[hi, wi, c])
+                                k = (kh * kW + kw_idx) * C_aligned + c
+                                idx = feature_index(K_eff_aligned, M_padded, 1,
+                                                    C2_in, k + 1, m + 1, 1)
+                                inp_fp16[idx] = val
+
+        dev.sync_to_device(input_buf)
+
+        output = np.zeros((H_out, W_out, N), dtype=np.float32)
+
+        for seg in segments:
+            n_aligned = align_up(seg.n_size, 16)
+
+            ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+            weight_offset = int(weight_index_fp16(K_eff_aligned, seg.n_offset + 1, 1)) * 2
+            gen_conv_fp16(
+                ops, M, K_eff_aligned, n_aligned,
+                input_buf.dma_addr,
+                weights_buf.dma_addr + weight_offset,
+                output_buf.dma_addr,
+                relu=relu,
+            )
+
+            fill_task(task_buf, regcmd_buf.dma_addr)
+            dev.sync_to_device(regcmd_buf)
+            dev.sync_to_device(task_buf)
+            output_buf.zero(n_aligned * M_padded * 4)
+            dev.sync_to_device(output_buf)
+
+            dev.submit(task_buf, 1 << seg.core)
+
+            dev.sync_from_device(output_buf)
+            out = output_buf.as_np(np.float32, count=n_aligned * M_padded)
+
+            for h in range(H_out):
+                for w in range(W_out):
+                    m = h * W_out + w
+                    for n in range(seg.n_size):
+                        idx = feature_index(n_aligned, M_padded, 1, C2_out,
+                                            n + 1, m + 1, 1)
+                        output[h, w, seg.n_offset + n] = out[idx]
+
+        return output
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# pool_f32
+# ---------------------------------------------------------------------------
+
+def pool_f32(dev, input_f32, H, W, C, kH, kW, stride_h, stride_w,
+             pad_h, pad_w, method, core_mask=0x1):
+    """Standalone PPU pooling: avg (0), max (1), or min (2).
+
+    Parameters
+    ----------
+    input_f32 : numpy float32 array, shape ``[H, W, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H_out, W_out, C]``
+    """
+    inp = np.asarray(input_f32, dtype=np.float32).reshape(H, W, C)
+
+    H_out = (H + 2 * pad_h - kH) // stride_h + 1
+    W_out = (W + 2 * pad_w - kW) // stride_w + 1
+
+    C_aligned = align_up(C, 32)
+    C2 = 8  # FP16
+
+    input_size = C_aligned * H * W * 2
+    output_size = C_aligned * H_out * W_out * 2
+    regcmd_size = REGCMD_COUNT_PPU * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # FP32 -> FP16 in NPU feature layout [C/8, H, W, 8]
+        inp_fp16 = input_buf.as_np(np.float16, count=C_aligned * H * W)
+        inp_fp16[:] = 0
+
+        for h in range(H):
+            for w in range(W):
+                for c in range(C):
+                    idx = feature_index(C_aligned, H, W, C2, c + 1, h + 1, w + 1)
+                    inp_fp16[idx] = np.float16(inp[h, w, c])
+
+        dev.sync_to_device(input_buf)
+
+        # Generate PPU register commands
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_PPU)
+        gen_pool(
+            ops, H, W, C_aligned, kH, kW, stride_h, stride_w,
+            pad_h, pad_h, pad_w, pad_w,
+            method, input_buf.dma_addr, output_buf.dma_addr,
+            PREC_FLOAT16,
+        )
+
+        fill_pool_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(output_size)
+        dev.sync_to_device(output_buf)
+
+        # Submit to first active core
+        mask = 1
+        for i in range(3):
+            if core_mask & (1 << i):
+                mask = 1 << i
+                break
+        dev.submit(task_buf, mask)
+
+        # Gather FP16 output -> FP32
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=C_aligned * H_out * W_out)
+
+        output = np.zeros((H_out, W_out, C), dtype=np.float32)
+        for h in range(H_out):
+            for w in range(W_out):
+                for c in range(C):
+                    idx = feature_index(C_aligned, H_out, W_out, C2,
+                                        c + 1, h + 1, w + 1)
+                    output[h, w, c] = float(out_fp16[idx])
+
+        return output
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)

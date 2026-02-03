@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Python driver for the RK3588 NPU (no closed-source blobs).
+
+Quick start::
+
+    import numpy as np
+    from rknpu import Device
+    from rknpu.compute import matmul_f32, prepare_weights_fp16
+
+    with Device() as dev:
+        K, N = 64, 32
+        weights = np.random.randn(K, N).astype(np.float32)
+        wbuf = prepare_weights_fp16(dev, weights, K, N)
+
+        A = np.random.randn(4, K).astype(np.float32)
+        C = matmul_f32(dev, A, wbuf, N)
+
+        dev.free(wbuf)
+"""
+from .device import Device, Buffer, MEM_DEFAULT, MEM_TASK
+from .layout import feature_index, weight_index_fp16, weight_index_int8
+from .regcmd import pad_m, REGCMD_COUNT, REGCMD_COUNT_PPU
+from .compute import (
+    matmul_f32,
+    matmul_fp16,
+    matmul_int8,
+    prepare_weights_fp16,
+    conv2d_f32,
+    prepare_conv2d_weights_fp16,
+    pool_f32,
+)
+
+__all__ = [
+    "Device", "Buffer", "MEM_DEFAULT", "MEM_TASK",
+    "feature_index", "weight_index_fp16", "weight_index_int8",
+    "pad_m",
+    "matmul_f32", "matmul_fp16", "matmul_int8",
+    "prepare_weights_fp16",
+    "conv2d_f32", "prepare_conv2d_weights_fp16",
+    "pool_f32",
+]
