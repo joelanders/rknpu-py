@@ -686,14 +686,23 @@ def patch_pc_chain(ops, next_dma_addr, next_n_cmds=REGCMD_COUNT):
     ops[109] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
 
 
-def patch_pc_chain_ew(ops, next_dma_addr, next_n_cmds=REGCMD_COUNT_EW):
+def patch_pc_chain_ew(ops, next_dma_addr, next_regcfg_amount=REGCFG_AMOUNT_EW):
     """Patch PC tail of a DPU-only EW task to chain to the next task.
 
     Same mechanism as :func:`patch_pc_chain` but for the 73-command EW
     regcmd format (PC tail at indices 69-70 instead of 108-109).
+
+    Parameters
+    ----------
+    ops : numpy uint64 array (length REGCMD_COUNT_EW)
+    next_dma_addr : int
+        Absolute DMA address of the next task's regcmd blob.
+    next_regcfg_amount : int
+        ``regcfg_amount`` of the next task (default 69 for EW).
     """
+    pc_amt = (next_regcfg_amount + 4 + 1) // 2 - 1
     ops[REGCFG_AMOUNT_EW] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
-    ops[REGCFG_AMOUNT_EW + 1] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+    ops[REGCFG_AMOUNT_EW + 1] = npuop(OP_REG_PC, pc_amt, PC_REGISTER_AMOUNTS)
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +834,8 @@ def fill_matmul_descriptors(M, K, N, input_dma, weights_dma, output_dma,
 # ---------------------------------------------------------------------------
 
 def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
-                    fp16_output=False, relu=False, sigmoid=False):
+                    fp16_output=False, relu=False, sigmoid=False,
+                    cna_surf_stride=None, dst_surf_stride=None):
     """Generate 112 register commands for FP16 matmul.
 
     Parameters
@@ -842,10 +852,21 @@ def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
     sigmoid : bool
         Fuse sigmoid activation via DPU LUT.  Requires prior LUT upload
         via :func:`gen_lut_upload` with sigmoid tables.  Implies fp16_output.
+    cna_surf_stride : int or None
+        Override CNA input surface stride (for reading tiles from a larger
+        buffer).  If None, computed from M as usual.
+    dst_surf_stride : int or None
+        Override DPU output surface stride (for writing tiles into a larger
+        buffer).  If None, computed from M as usual.
     """
     cna, core, dpu = fill_matmul_descriptors(
         M, K, N, input_dma, weights_dma, output_dma, relu, PREC_FP16_CFG,
     )
+    if cna_surf_stride is not None:
+        cna.surf_stride = cna_surf_stride
+    if dst_surf_stride is not None:
+        dpu.dst_surf_stride = dst_surf_stride
+        dpu.surf_add = dst_surf_stride * PREC_FP16_CFG.surf_multiplier
     if sigmoid:
         fp16_output = True
         # Sigmoid LUT configuration — values from RKNN trace (probe_sigmoid)

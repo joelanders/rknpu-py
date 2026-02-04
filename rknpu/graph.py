@@ -26,13 +26,16 @@ from onnx import numpy_helper
 
 from .device import Device, Buffer, RknpuTask, MEM_DEFAULT, MEM_TASK
 from .regcmd import (
-    REGCMD_COUNT, REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
-    REGCMD_COUNT_LUT_UPLOAD, TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
+    REGCMD_COUNT, REGCFG_AMOUNT,
+    REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
+    REGCMD_COUNT_LUT_UPLOAD, TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
+    TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     gen_matmul_fp16, gen_ew_op, gen_bs_mul,
     gen_lut_upload, gen_lut_execute,
     patch_pc_chain,
     pad_m,
+    npuop, OP_REG_PC, PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
 )
 from .compute import (
     align_up, prepare_weights_fp16, TASK_SIZE, fill_tasks,
@@ -110,6 +113,135 @@ class _BufferPool:
                 pass
         self._all.clear()
         self._pools.clear()
+
+
+@dataclass
+class _BatchTask:
+    """One task within a batched submit."""
+    regcmd_dma: int
+    regcfg_amount: int
+    regcmd_count: int
+    enable_mask: int
+    int_mask: int
+    int_clear: int
+    regcmd_buf: Buffer
+    regcmd_offset: int
+
+
+class SubmitBatch:
+    """Accumulates NPU tasks across operations for a single submit.
+
+    Cross-type PC chaining (CNA+DPU ↔ EW) is handled uniformly: the PC
+    tail at ``ops[regcfg_amount]`` is the same for all task types.
+    """
+
+    __slots__ = ('_dev', '_pool', '_tasks', '_bufs_to_sync',
+                 '_bufs_to_free', '_bufs_to_free_task')
+
+    def __init__(self, dev, pool):
+        self._dev = dev
+        self._pool = pool
+        self._tasks: list[_BatchTask] = []
+        self._bufs_to_sync: list[Buffer] = []
+        self._bufs_to_free: list[Buffer] = []
+        self._bufs_to_free_task: list[Buffer] = []
+
+    def add_cna_dpu(self, regcmd_buf, offset=0, count=1):
+        """Add *count* CNA+DPU tasks (e.g. matmul M-tiles)."""
+        for i in range(count):
+            off = offset + i * REGCMD_BYTES
+            self._tasks.append(_BatchTask(
+                regcmd_dma=regcmd_buf.dma_addr + off,
+                regcfg_amount=REGCFG_AMOUNT,
+                regcmd_count=REGCMD_COUNT,
+                enable_mask=TASK_ENABLE_MASK,
+                int_mask=TASK_INT_MASK,
+                int_clear=TASK_INT_CLEAR,
+                regcmd_buf=regcmd_buf,
+                regcmd_offset=off,
+            ))
+
+    def add_ew(self, regcmd_buf, offset=0):
+        """Add one DPU+RDMA elementwise task."""
+        self._tasks.append(_BatchTask(
+            regcmd_dma=regcmd_buf.dma_addr + offset,
+            regcfg_amount=REGCFG_AMOUNT_EW,
+            regcmd_count=REGCMD_COUNT_EW,
+            enable_mask=TASK_EW_ENABLE_MASK,
+            int_mask=TASK_EW_INT_MASK,
+            int_clear=TASK_EW_INT_CLEAR,
+            regcmd_buf=regcmd_buf,
+            regcmd_offset=offset,
+        ))
+
+    def needs_sync(self, buf):
+        """Register *buf* for ``sync_to_device`` at flush time."""
+        self._bufs_to_sync.append(buf)
+
+    def defer_free(self, buf, task=False):
+        """Return *buf* to pool after the next flush.
+
+        Must not be freed before flush because the batch still needs
+        the buffer's DMA memory for hardware submission.
+        """
+        if task:
+            self._bufs_to_free_task.append(buf)
+        else:
+            self._bufs_to_free.append(buf)
+
+    def flush(self):
+        """Patch PC chains, fill task structs, sync, submit."""
+        if not self._tasks:
+            return
+        n = len(self._tasks)
+
+        # 1. Patch cross-task PC chains
+        for i in range(n - 1):
+            cur = self._tasks[i]
+            nxt = self._tasks[i + 1]
+            ops = np.frombuffer(cur.regcmd_buf._mmap, dtype=np.uint64,
+                                count=cur.regcmd_count,
+                                offset=cur.regcmd_offset)
+            ops[cur.regcfg_amount] = npuop(
+                OP_REG_PC, nxt.regcmd_dma & 0xFFFFFFFF, PC_BASE_ADDRESS)
+            # Kernel formula: (regcfg_amount + 4 + scale-1) // scale - 1
+            # with scale=2.  Handles odd regcmd counts (EW has 73 cmds).
+            pc_amt = (nxt.regcfg_amount + 4 + 1) // 2 - 1
+            ops[cur.regcfg_amount + 1] = npuop(
+                OP_REG_PC, pc_amt, PC_REGISTER_AMOUNTS)
+
+        # 2. Fill task structs into a single task buffer
+        task_buf = self._pool.get(n * TASK_SIZE, MEM_TASK)
+        for i, bt in enumerate(self._tasks):
+            t = RknpuTask()
+            t.enable_mask = bt.enable_mask
+            t.int_mask = bt.int_mask
+            t.int_clear = bt.int_clear
+            t.regcfg_amount = bt.regcfg_amount
+            t.regcmd_addr = bt.regcmd_dma
+            task_buf.write_bytes(bytes(t), offset=i * TASK_SIZE)
+
+        # 3. Sync all registered buffers (deduplicated)
+        synced = set()
+        for buf in self._bufs_to_sync:
+            bid = id(buf)
+            if bid not in synced:
+                self._dev.sync_to_device(buf)
+                synced.add(bid)
+        self._dev.sync_to_device(task_buf)
+
+        # 4. Single submit
+        self._dev.submit(task_buf, 0x1, num_tasks=n)
+
+        self._pool.put(task_buf, MEM_TASK)
+        for buf in self._bufs_to_free:
+            self._pool.put(buf)
+        for buf in self._bufs_to_free_task:
+            self._pool.put(buf, MEM_TASK)
+        self._tasks.clear()
+        self._bufs_to_sync.clear()
+        self._bufs_to_free.clear()
+        self._bufs_to_free_task.clear()
 
 
 def _as_2d(shape):
@@ -211,14 +343,14 @@ def _gather_from_npu_offset(buf, byte_offset, M, C, C_aligned, Mp):
 # ---------------------------------------------------------------------------
 
 def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
-                 dyn_weight_cache=None, pool=None):
+                 dyn_weight_cache=None, pool=None, batch=None):
     """Execute MatMul on NPU (initializer weights) or CPU (dynamic×dynamic).
 
     For initializer weights: flattens N-D input to 2D, runs NPU matmul with
-    per-tile scatter/gather, restores N-D output shape.
+    stride-overridden tiles writing directly into a full output buffer.
 
     For dynamic×dynamic (e.g., attention QK^T): batched NPU matmul with
-    runtime weight packing and caching.
+    runtime weight packing and caching (always immediate submit).
     """
     inp_name, weight_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -323,14 +455,18 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
             if weight_bufs and weight_name in weight_bufs
             else prepare_weights_fp16(dev, W, K, N))
 
-    # Check if we can directly extract tiles from NPU-resident buffer
-    # (avoids FP16→FP32→FP16 round-trip through gather/scatter)
+    # Prepare input: use NPU-resident buffer directly or scatter from CPU
     npu_direct = (inp_info.state == TensorState.NPU
                   and inp_info.npu_C == K_aligned
                   and inp_info.npu_Mp == Mp)
 
-    if not npu_direct:
-        # Ensure input is available as CPU data for per-tile scatter
+    _alloc = pool.get if pool else dev.alloc
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
+
+    if npu_direct:
+        inp_buf = inp_info.npu_buf
+    else:
+        # Ensure input on CPU, scatter full [M, K] into one NPU buffer
         if inp_info.state == TensorState.NPU:
             M2, K2 = _as_2d(inp_info.shape)
             inp_info.cpu_data = _gather_from_npu(
@@ -339,69 +475,39 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
             ).reshape(inp_info.shape)
             inp_info.state = TensorState.CPU
         inp_cpu = inp_info.cpu_data.reshape(M, K)
+        inp_buf = _scatter_to_npu(dev, inp_cpu, M, K, K_aligned, Mp,
+                                   pool=pool)
 
-    # M-tiling with PC chaining: single submit for all tiles.
-    # PC chaining requires uniform M across all tiles (hardware constraint).
+    # M-tiling
     M_tile = _compute_m_tile(K_aligned)
     if M_tile > Mp:
         M_tile = Mp
     n_tiles = (M + M_tile - 1) // M_tile
 
-    _alloc = pool.get if pool else dev.alloc
-    # Output buffer: tiled [N_aligned/8, Mp, 1, 8] FP16 for full M
-    out_size = Mp * N_aligned * 2
-    out_buf = _alloc(out_size)
+    # Full output buffer — tiles write directly here via stride override
+    out_buf = _alloc(Mp * N_aligned * 2)
+    out_buf.zero(Mp * N_aligned * 2)
 
-    Mp_tile = pad_m(M_tile)
-    inp_tile_bytes = Mp_tile * K_aligned * 2
-    out_tile_bytes = Mp_tile * N_aligned * 2
+    # Stride overrides: tile DMA addresses are offsets within full buffers
+    cna_surf = 4 * (Mp // 4 - 1)   # CNA input surface stride for full M
+    dst_stride = Mp                  # DPU output surface stride for full M
 
-    # Allocate contiguous regions for all tiles
-    all_inp = _alloc(n_tiles * inp_tile_bytes)
-    all_out = _alloc(n_tiles * out_tile_bytes)
     regcmd_buf = _alloc(n_tiles * REGCMD_BYTES)
-    task_buf = _alloc(n_tiles * TASK_SIZE, MEM_TASK)
 
-    if npu_direct:
-        # Direct byte-level tile extraction from NPU-resident buffer.
-        # Both buffers use tiled format [C/8, Mp, 1, 8] with C2=8 FP16 values
-        # per surface row. We reshape as uint16 and slice rows directly.
-        dev.sync_from_device(inp_info.npu_buf)
-        n_surfaces = K_aligned // C2
-        full_u16 = np.frombuffer(
-            inp_info.npu_buf._mmap, dtype=np.uint16,
-            count=n_surfaces * Mp * C2,
-        ).reshape(n_surfaces, Mp, C2)
-        for t_idx in range(n_tiles):
-            m_off = t_idx * M_tile
-            M_actual = min(M - m_off, M_tile)
-            tile_u16 = np.frombuffer(
-                all_inp._mmap, dtype=np.uint16,
-                count=n_surfaces * Mp_tile * C2,
-                offset=t_idx * inp_tile_bytes,
-            ).reshape(n_surfaces, Mp_tile, C2)
-            tile_u16[:] = 0
-            tile_u16[:, :M_actual, :] = full_u16[:, m_off:m_off + M_actual, :]
-    else:
-        # Scatter input tiles — real data only; padding stays zero
-        all_inp.zero(n_tiles * inp_tile_bytes)
-        for t_idx in range(n_tiles):
-            m_off = t_idx * M_tile
-            M_actual = min(M - m_off, M_tile)
-            _scatter_to_npu_offset(all_inp, t_idx * inp_tile_bytes,
-                                   inp_cpu[m_off:m_off + M_actual],
-                                   M_actual, K, K_aligned, Mp_tile)
-
-    # Generate regcmds — all tiles use M_tile (uniform height)
+    # Generate regcmds with stride overrides
     for t_idx in range(n_tiles):
+        m_off = t_idx * M_tile
+        M_this = min(M - m_off, M_tile)   # last tile may be shorter
+        tile_inp_dma = inp_buf.dma_addr + m_off * C2 * 2
+        tile_out_dma = out_buf.dma_addr + m_off * C2 * 2
         ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                             count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
         gen_matmul_fp16(
-            ops, M_tile, K_aligned, N_aligned,
-            all_inp.dma_addr + t_idx * inp_tile_bytes,
-            wbuf.dma_addr,
-            all_out.dma_addr + t_idx * out_tile_bytes,
+            ops, M_this, K_aligned, N_aligned,
+            tile_inp_dma, wbuf.dma_addr, tile_out_dma,
             fp16_output=True,
+            cna_surf_stride=cna_surf,
+            dst_surf_stride=dst_stride,
         )
 
     # Patch PC chain between consecutive tiles
@@ -410,48 +516,36 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
                             count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
         patch_pc_chain(ops, regcmd_buf.dma_addr + (t_idx + 1) * REGCMD_BYTES)
 
-    # Fill task structs
-    fill_tasks(task_buf, [regcmd_buf.dma_addr + t_idx * REGCMD_BYTES
-                          for t_idx in range(n_tiles)])
+    if batch is not None:
+        # Add tiles to batch — batch will handle PC chain to next op
+        batch.needs_sync(inp_buf)
+        batch.needs_sync(out_buf)
+        batch.needs_sync(regcmd_buf)
+        batch.add_cna_dpu(regcmd_buf, offset=0, count=n_tiles)
+        # Defer frees — batch still needs these DMA buffers until flush
+        batch.defer_free(regcmd_buf)
+        if not npu_direct:
+            batch.defer_free(inp_buf)
+    else:
+        # Immediate submit (backward compat)
+        task_buf = _alloc(n_tiles * TASK_SIZE, MEM_TASK)
+        fill_tasks(task_buf, [regcmd_buf.dma_addr + t_idx * REGCMD_BYTES
+                              for t_idx in range(n_tiles)])
+        dev.sync_to_device(inp_buf)
+        dev.sync_to_device(out_buf)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1, num_tasks=n_tiles)
+        _free(task_buf, MEM_TASK)
+        _free(regcmd_buf)
+        if not npu_direct:
+            _free(inp_buf)
 
-    # Zero output, sync, single submit
-    all_out.zero(n_tiles * out_tile_bytes)
-    dev.sync_to_device(all_inp)
-    dev.sync_to_device(all_out)
-    dev.sync_to_device(regcmd_buf)
-    dev.sync_to_device(task_buf)
-    dev.submit(task_buf, 0x1, num_tasks=n_tiles)
-
-    # Gather real rows from each tile into the full output buffer.
-    # Both tile and full buffers use tiled format [n_surf, rows, C2], so
-    # we copy row slices directly without format conversion.
-    dev.sync_from_device(all_out)
-    n_surf_out = N_aligned // C2
-    out_fp16_full = out_buf.as_np(np.float16, count=Mp * N_aligned)
-    out_tiled = out_fp16_full.reshape(n_surf_out, Mp, C2)
-    out_tiled[:] = 0
-    for t_idx in range(n_tiles):
-        m_off = t_idx * M_tile
-        M_actual = min(M - m_off, M_tile)
-        tile_fp16 = np.frombuffer(
-            all_out._mmap, dtype=np.float16,
-            count=n_surf_out * Mp_tile * C2,
-            offset=t_idx * out_tile_bytes,
-        ).reshape(n_surf_out, Mp_tile, C2)
-        out_tiled[:, m_off:m_off + M_actual, :] = tile_fp16[:, :M_actual, :]
-
-    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
-    _free(all_inp)
-    _free(all_out)
-    _free(regcmd_buf)
-    _free(task_buf, MEM_TASK)
-
-    dev.sync_to_device(out_buf)
     if not (weight_bufs and weight_name in weight_bufs):
-        if pool:
-            pool.put(wbuf)
+        if batch is not None:
+            batch.defer_free(wbuf)
         else:
-            dev.free(wbuf)
+            _free(wbuf)
 
     # Output shape: batch dims from input, last dim = N
     out_shape = (*nd_shape[:-1], N)
@@ -462,7 +556,8 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     )
 
 
-def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None):
+def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None,
+              batch=None):
     """Execute Add on NPU: element-wise or broadcast bias."""
     a_name, b_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -520,15 +615,14 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None):
                 f"Unsupported Add shapes: A={a_info.shape}, B={b_data.shape}")
 
     _alloc = pool.get if pool else dev.alloc
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
     out_buf = _alloc(Mp * N_aligned * 2)
     out_fp16 = out_buf.as_np(np.float16, count=Mp * N_aligned)
     out_fp16[:] = 0
-    dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
     regcmd_buf = _alloc(REGCMD_EW_BYTES)
-    task_buf = _alloc(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     gen_ew_op(
@@ -539,24 +633,25 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None):
         dst_dma=out_buf.dma_addr,
         surf_stride=surf_stride,
     )
-    dev.sync_to_device(regcmd_buf)
 
-    t = RknpuTask()
-    t.enable_mask = TASK_EW_ENABLE_MASK
-    t.int_mask = TASK_EW_INT_MASK
-    t.int_clear = TASK_EW_INT_CLEAR
-    t.regcfg_amount = REGCFG_AMOUNT_EW
-    t.regcmd_addr = regcmd_buf.dma_addr
-    task_buf.write_bytes(bytes(t))
-    dev.sync_to_device(task_buf)
-
-    dev.submit(task_buf, 0x1)
-
-    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
-    _free(regcmd_buf)
-    _free(task_buf, MEM_TASK)
-    if not cached_bias and (is_bias or is_same_shape):
-        _free(bias_buf)
+    if batch is not None:
+        batch.needs_sync(out_buf)
+        batch.needs_sync(regcmd_buf)
+        batch.add_ew(regcmd_buf)
+        batch.defer_free(regcmd_buf)
+        if not cached_bias and (is_bias or is_same_shape):
+            batch.defer_free(bias_buf)
+    else:
+        dev.sync_to_device(out_buf)
+        dev.sync_to_device(regcmd_buf)
+        task_buf = _alloc(TASK_SIZE, MEM_TASK)
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+        _free(regcmd_buf)
+        _free(task_buf, MEM_TASK)
+        if not cached_bias and (is_bias or is_same_shape):
+            _free(bias_buf)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -565,7 +660,7 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None):
     )
 
 
-def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
+def _exec_mul_scalar(dev, tensors, node, init_map, pool=None, batch=None):
     """Execute Mul by scalar on NPU via BS mul."""
     a_name, b_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -594,15 +689,14 @@ def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
         info.state = TensorState.NPU
 
     _alloc = pool.get if pool else dev.alloc
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
     out_buf = _alloc(Mp * N_aligned * 2)
     out_fp16 = out_buf.as_np(np.float16, count=Mp * N_aligned)
     out_fp16[:] = 0
-    dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
     regcmd_buf = _alloc(REGCMD_EW_BYTES)
-    task_buf = _alloc(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     scalar_fp16 = int(np.float16(scalar_val).view(np.uint16))
@@ -614,22 +708,21 @@ def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
         surf_stride=surf_stride,
         scalar_fp16=scalar_fp16,
     )
-    dev.sync_to_device(regcmd_buf)
 
-    t = RknpuTask()
-    t.enable_mask = TASK_EW_ENABLE_MASK
-    t.int_mask = TASK_EW_INT_MASK
-    t.int_clear = TASK_EW_INT_CLEAR
-    t.regcfg_amount = REGCFG_AMOUNT_EW
-    t.regcmd_addr = regcmd_buf.dma_addr
-    task_buf.write_bytes(bytes(t))
-    dev.sync_to_device(task_buf)
-
-    dev.submit(task_buf, 0x1)
-
-    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
-    _free(regcmd_buf)
-    _free(task_buf, MEM_TASK)
+    if batch is not None:
+        batch.needs_sync(out_buf)
+        batch.needs_sync(regcmd_buf)
+        batch.add_ew(regcmd_buf)
+        batch.defer_free(regcmd_buf)
+    else:
+        dev.sync_to_device(out_buf)
+        dev.sync_to_device(regcmd_buf)
+        task_buf = _alloc(TASK_SIZE, MEM_TASK)
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+        _free(regcmd_buf)
+        _free(task_buf, MEM_TASK)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -639,7 +732,7 @@ def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
     return True  # success
 
 
-def _exec_ew_mul_npu(dev, tensors, node, init_map, pool=None):
+def _exec_ew_mul_npu(dev, tensors, node, init_map, pool=None, batch=None):
     """Execute element-wise Mul on NPU via DPU EW multiply.
 
     Both inputs must be same-shape runtime tensors (≤3D).
@@ -675,12 +768,10 @@ def _exec_ew_mul_npu(dev, tensors, node, init_map, pool=None):
 
     out_buf = pool.get(Mp * N_aligned * 2)
     out_buf.zero(Mp * N_aligned * 2)
-    dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
     regcmd_buf = pool.get(REGCMD_EW_BYTES)
-    task_buf = pool.get(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     gen_ew_op(
@@ -691,15 +782,21 @@ def _exec_ew_mul_npu(dev, tensors, node, init_map, pool=None):
         dst_dma=out_buf.dma_addr,
         surf_stride=surf_stride,
     )
-    dev.sync_to_device(regcmd_buf)
 
-    fill_ew_task(task_buf, regcmd_buf.dma_addr)
-    dev.sync_to_device(task_buf)
-
-    dev.submit(task_buf, 0x1)
-
-    pool.put(regcmd_buf)
-    pool.put(task_buf, MEM_TASK)
+    if batch is not None:
+        batch.needs_sync(out_buf)
+        batch.needs_sync(regcmd_buf)
+        batch.add_ew(regcmd_buf)
+        batch.defer_free(regcmd_buf)
+    else:
+        dev.sync_to_device(out_buf)
+        dev.sync_to_device(regcmd_buf)
+        task_buf = pool.get(TASK_SIZE, MEM_TASK)
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+        pool.put(regcmd_buf)
+        pool.put(task_buf, MEM_TASK)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -759,7 +856,7 @@ def _exec_layer_norm_cpu(dev, tensors, node, init_map):
 
 
 def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
-                      sigmoid_wbufs=None):
+                      sigmoid_wbufs=None, batch=None):
     """Execute Sigmoid on NPU via DPU+RDMA LUT activation.
 
     Uses gen_lut_execute() with sigmoid parameters — a single DPU+RDMA
@@ -772,6 +869,11 @@ def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
         has been uploaded in this run.  Modified in-place.
     sigmoid_wbufs : dict or None
         Unused (kept for API compatibility).
+    batch : SubmitBatch or None
+        If provided, LUT execute task is added to batch instead of
+        submitted immediately.  LUT upload is always immediate (separate
+        submit) because it has 1097 regcfg commands — too large for
+        PINGPONG interleave with other task types.
     """
     x_info = tensors[node.input[0]]
     out_name = node.output[0]
@@ -780,8 +882,10 @@ def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
     Mp = pad_m(M)
     N_aligned = align_up(N, 16)
 
-    # Step 1: Upload sigmoid LUT (once per run)
+    # Step 1: Upload sigmoid LUT (once per run, always immediate submit)
     if not lut_uploaded[0]:
+        if batch is not None:
+            batch.flush()  # drain pending tasks before LUT upload
         regcmd_lut = pool.get(REGCMD_LUT_UPLOAD_BYTES)
         task_buf = pool.get(TASK_SIZE, MEM_TASK)
         dummy_buf = pool.get(16)
@@ -809,12 +913,10 @@ def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
     # Step 3: Allocate output, run DPU+RDMA LUT sigmoid
     out_buf = pool.get(Mp * N_aligned * 2)
     out_buf.zero(Mp * N_aligned * 2)
-    dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
     regcmd_buf = pool.get(REGCMD_EW_BYTES)
-    task_buf = pool.get(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     gen_lut_execute(
@@ -825,15 +927,21 @@ def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
         surf_stride=surf_stride,
         bn_mul_cfg=0x69120000,
     )
-    dev.sync_to_device(regcmd_buf)
 
-    fill_ew_task(task_buf, regcmd_buf.dma_addr)
-    dev.sync_to_device(task_buf)
-
-    dev.submit(task_buf, 0x1)
-
-    pool.put(regcmd_buf)
-    pool.put(task_buf, MEM_TASK)
+    if batch is not None:
+        batch.needs_sync(out_buf)
+        batch.needs_sync(regcmd_buf)
+        batch.add_ew(regcmd_buf)
+        batch.defer_free(regcmd_buf)
+    else:
+        dev.sync_to_device(out_buf)
+        dev.sync_to_device(regcmd_buf)
+        task_buf = pool.get(TASK_SIZE, MEM_TASK)
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+        pool.put(regcmd_buf)
+        pool.put(task_buf, MEM_TASK)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -1117,9 +1225,11 @@ class CompiledGraph:
                 cpu_data=arr.astype(np.float32),
             )
 
-        # Execute nodes
+        # Execute nodes with batched NPU submission
+        batch = SubmitBatch(dev, self._pool)
         for node in self.nodes:
-            self._exec_node(dev, tensors, node)
+            self._exec_node(dev, tensors, node, batch)
+        batch.flush()  # flush any remaining NPU ops
 
         # Gather outputs
         results = {}
@@ -1152,31 +1262,48 @@ class CompiledGraph:
 
         return results
 
-    def _exec_node(self, dev, tensors, node):
-        """Dispatch a single ONNX node to NPU or CPU."""
+    def _exec_node(self, dev, tensors, node, batch):
+        """Dispatch a single ONNX node to NPU or CPU.
+
+        NPU ops are added to *batch* for deferred submission.  CPU ops
+        flush the batch first (they need NPU results materialized).
+        """
         op = node.op_type
         pool = self._pool
 
+        # CPU ops need NPU data materialized first
+        cpu_ops = {'LayerNormalization', 'Softmax', 'Reshape',
+                   'Transpose', 'Split', 'Concat'}
+        if op in cpu_ops:
+            batch.flush()
+
         if op == 'MatMul':
+            if node.input[1] not in self.init_map:
+                # Dynamic matmul needs _ensure_cpu — flush first
+                batch.flush()
             _exec_matmul(dev, tensors, node, self.init_map,
                          self._weight_bufs, self._dyn_weight_cache,
-                         pool=pool)
+                         pool=pool,
+                         batch=batch if node.input[1] in self.init_map
+                         else None)
 
         elif op == 'Add':
             _exec_add(dev, tensors, node, self.init_map, self._bias_bufs,
-                      pool=pool)
+                      pool=pool, batch=batch)
 
         elif op == 'Mul':
             kind = _classify_mul(node, self.init_map, tensors)
             if kind == 'scalar':
                 result = _exec_mul_scalar(dev, tensors, node, self.init_map,
-                                          pool=pool)
+                                          pool=pool, batch=batch)
                 if result is None:
+                    batch.flush()
                     self._exec_mul_cpu(dev, tensors, node)
             elif kind == 'ew_mul':
                 _exec_ew_mul_npu(dev, tensors, node, self.init_map,
-                                  pool=pool)
+                                  pool=pool, batch=batch)
             else:
+                batch.flush()
                 self._exec_mul_cpu(dev, tensors, node)
 
         elif op == 'LayerNormalization':
@@ -1186,7 +1313,8 @@ class CompiledGraph:
             _exec_sigmoid_npu(dev, tensors, node, self.init_map,
                               pool=pool,
                               lut_uploaded=self._sigmoid_lut_uploaded,
-                              sigmoid_wbufs=self._sigmoid_wbufs)
+                              sigmoid_wbufs=self._sigmoid_wbufs,
+                              batch=batch)
 
         elif op == 'Softmax':
             _exec_softmax_cpu(dev, tensors, node, self.init_map)
