@@ -27,16 +27,15 @@ from onnx import numpy_helper
 from .device import Device, Buffer, RknpuTask, MEM_TASK
 from .layout import feature_index
 from .regcmd import (
-    REGCMD_COUNT, REGCFG_AMOUNT,
-    REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
-    REGCMD_COUNT_LUT_UPLOAD, TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
-    TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
+    REGCMD_COUNT, REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
+    REGCMD_COUNT_LUT_UPLOAD, TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     gen_matmul_fp16, gen_ew_op, gen_bs_mul,
+    patch_pc_chain,
     pad_m,
 )
 from .compute import (
-    align_up, prepare_weights_fp16, TASK_SIZE,
+    align_up, prepare_weights_fp16, TASK_SIZE, fill_tasks,
 )
 
 # ---------------------------------------------------------------------------
@@ -147,35 +146,129 @@ def _scatter_bias(dev, bias_f32, N, N_aligned, Mp):
     return buf
 
 
+def _scatter_to_npu_offset(buf, byte_offset, data_f32, M, C, C_aligned, Mp):
+    """Scatter row-major [M, C] FP32 into NPU FP16 tiled layout at buf+offset."""
+    n_elems = Mp * C_aligned
+    fp16 = np.frombuffer(buf._mmap, dtype=np.float16,
+                         count=n_elems, offset=byte_offset)
+    fp16[:] = 0
+    src = data_f32[:M, :C].astype(np.float16)
+    m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
+    fp16[idx.ravel()] = src.ravel()
+
+
+def _gather_from_npu_offset(buf, byte_offset, M, C, C_aligned, Mp):
+    """Gather NPU FP16 tiled layout at buf+offset to row-major [M, C] FP32."""
+    n_elems = Mp * C_aligned
+    fp16 = np.frombuffer(buf._mmap, dtype=np.float16,
+                         count=n_elems, offset=byte_offset)
+    m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
+    return fp16[idx.ravel()].reshape(M, C).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # NPU op execution
 # ---------------------------------------------------------------------------
 
-def _exec_matmul(dev, tensors, node, init_map):
+def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
+                 dyn_weight_cache=None):
     """Execute MatMul on NPU (initializer weights) or CPU (dynamic×dynamic).
 
     For initializer weights: flattens N-D input to 2D, runs NPU matmul with
     per-tile scatter/gather, restores N-D output shape.
 
-    For dynamic×dynamic (e.g., attention QK^T): CPU FP16 via np.matmul which
-    handles batch dimensions natively.
+    For dynamic×dynamic (e.g., attention QK^T): batched NPU matmul with
+    runtime weight packing and caching.
     """
     inp_name, weight_name = node.input[0], node.input[1]
     out_name = node.output[0]
 
     inp_info = tensors[inp_name]
 
-    # --- Dynamic × dynamic MatMul: CPU FP16 path ---
+    # --- Dynamic × dynamic MatMul: batched NPU path ---
     if weight_name not in init_map:
         a = _ensure_cpu(dev, inp_info)
         b = _ensure_cpu(dev, tensors[weight_name])
-        a16 = a.astype(np.float16)
-        b16 = b.astype(np.float16)
-        result = np.matmul(a16, b16).astype(np.float32)
+
+        a_shape, b_shape = a.shape, b.shape
+        inner_M, inner_K = a_shape[-2], a_shape[-1]
+        inner_N = b_shape[-1]
+        batch_shape = np.broadcast_shapes(a_shape[:-2], b_shape[:-2])
+        n_batch = int(np.prod(batch_shape)) if batch_shape else 1
+
+        a_bc = np.broadcast_to(a, batch_shape + (inner_M, inner_K)).reshape(
+            n_batch, inner_M, inner_K)
+        b_bc = np.broadcast_to(b, batch_shape + (inner_K, inner_N)).reshape(
+            n_batch, inner_K, inner_N)
+
+        # Check cache for packed weights (keyed by tensor name)
+        cache_key = weight_name
+        if dyn_weight_cache is not None and cache_key in dyn_weight_cache:
+            wbufs = dyn_weight_cache[cache_key]
+        else:
+            wbufs = []
+            for i in range(n_batch):
+                wbuf = prepare_weights_fp16(dev, b_bc[i], inner_K, inner_N)
+                wbufs.append(wbuf)
+            if dyn_weight_cache is not None:
+                dyn_weight_cache[cache_key] = wbufs
+
+        K_aligned = align_up(inner_K, 32)
+        N_aligned = align_up(inner_N, 16)
+        Mp = pad_m(inner_M)
+
+        inp_tile_bytes = Mp * K_aligned * 2
+        out_tile_bytes = Mp * N_aligned * 2
+        all_inp = dev.alloc(n_batch * inp_tile_bytes)
+        all_out = dev.alloc(n_batch * out_tile_bytes)
+        regcmd_buf = dev.alloc(n_batch * REGCMD_BYTES)
+        task_buf = dev.alloc(n_batch * TASK_SIZE, MEM_TASK)
+
+        for i in range(n_batch):
+            _scatter_to_npu_offset(all_inp, i * inp_tile_bytes,
+                                   a_bc[i], inner_M, inner_K, K_aligned, Mp)
+            ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                                count=REGCMD_COUNT, offset=i * REGCMD_BYTES)
+            gen_matmul_fp16(ops, inner_M, K_aligned, N_aligned,
+                            all_inp.dma_addr + i * inp_tile_bytes,
+                            wbufs[i].dma_addr,
+                            all_out.dma_addr + i * out_tile_bytes,
+                            fp16_output=True)
+
+        for i in range(n_batch - 1):
+            ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                                count=REGCMD_COUNT, offset=i * REGCMD_BYTES)
+            patch_pc_chain(ops, regcmd_buf.dma_addr + (i + 1) * REGCMD_BYTES)
+
+        fill_tasks(task_buf, [regcmd_buf.dma_addr + i * REGCMD_BYTES
+                              for i in range(n_batch)])
+        all_out.zero(n_batch * out_tile_bytes)
+        dev.sync_to_device(all_inp)
+        dev.sync_to_device(all_out)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1, num_tasks=n_batch)
+
+        dev.sync_from_device(all_out)
+        result = np.zeros(batch_shape + (inner_M, inner_N), dtype=np.float32)
+        flat_result = result.reshape(n_batch, inner_M, inner_N)
+        for i in range(n_batch):
+            flat_result[i] = _gather_from_npu_offset(
+                all_out, i * out_tile_bytes,
+                inner_M, inner_N, N_aligned, Mp)
+
+        dev.free(all_inp)
+        dev.free(all_out)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
         tensors[out_name] = TensorInfo(
             name=out_name, shape=result.shape,
-            state=TensorState.CPU, cpu_data=result,
-        )
+            state=TensorState.CPU, cpu_data=result)
         return
 
     # --- Initializer weight MatMul: NPU path ---
@@ -188,7 +281,9 @@ def _exec_matmul(dev, tensors, node, init_map):
     K_aligned = align_up(K, 32)
     N_aligned = align_up(N, 16)
 
-    wbuf = prepare_weights_fp16(dev, W, K, N)
+    wbuf = (weight_bufs[weight_name]
+            if weight_bufs and weight_name in weight_bufs
+            else prepare_weights_fp16(dev, W, K, N))
 
     # Ensure input is available as CPU data for per-tile scatter (flattened 2D)
     if inp_info.state == TensorState.NPU:
@@ -200,71 +295,92 @@ def _exec_matmul(dev, tensors, node, init_map):
         inp_info.state = TensorState.CPU
     inp_cpu = inp_info.cpu_data.reshape(M, K)
 
-    # M-tiling
+    # M-tiling with PC chaining: single submit for all tiles
     M_tile = _compute_m_tile(K_aligned)
     if M_tile > Mp:
         M_tile = Mp
 
-    # Output buffer: tiled [N_aligned/8, Mp, 1, 8] FP16 for full M
-    out_size = Mp * N_aligned * 2
-    out_buf = dev.alloc(out_size)
-    out_fp16_full = out_buf.as_np(np.float16, count=Mp * N_aligned)
-    out_fp16_full[:] = 0
-
+    # Build tile descriptors
+    tiles = []
     for m_off in range(0, M, M_tile):
         M_this = min(M - m_off, M_tile)
         Mp_this = pad_m(M_this)
+        tiles.append((m_off, M_this, Mp_this))
+    n_tiles = len(tiles)
 
-        tile_inp_buf = _scatter_to_npu(dev, inp_cpu[m_off:m_off + M_this],
-                                       M_this, K, K_aligned, Mp_this)
+    # Output buffer: tiled [N_aligned/8, Mp, 1, 8] FP16 for full M
+    out_size = Mp * N_aligned * 2
+    out_buf = dev.alloc(out_size)
 
-        tile_out_size = Mp_this * N_aligned * 2
-        tile_out_buf = dev.alloc(tile_out_size)
-        tile_out = tile_out_buf.as_np(np.float16, count=Mp_this * N_aligned)
-        tile_out[:] = 0
-        dev.sync_to_device(tile_out_buf)
+    # All tiles use same Mp_tile for uniform buffer layout
+    Mp_tile = pad_m(M_tile)
+    inp_tile_bytes = Mp_tile * K_aligned * 2
+    out_tile_bytes = Mp_tile * N_aligned * 2
 
-        regcmd_buf = dev.alloc(REGCMD_BYTES)
-        task_buf = dev.alloc(TASK_SIZE, MEM_TASK)
+    # Allocate contiguous regions for all tiles
+    all_inp = dev.alloc(n_tiles * inp_tile_bytes)
+    all_out = dev.alloc(n_tiles * out_tile_bytes)
+    regcmd_buf = dev.alloc(n_tiles * REGCMD_BYTES)
+    task_buf = dev.alloc(n_tiles * TASK_SIZE, MEM_TASK)
 
-        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+    # Scatter all input tiles
+    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+        _scatter_to_npu_offset(all_inp, t_idx * inp_tile_bytes,
+                               inp_cpu[m_off:m_off + M_this],
+                               M_this, K, K_aligned, Mp_tile)
+
+    # Generate all regcmds
+    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+        ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                            count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
         gen_matmul_fp16(
             ops, M_this, K_aligned, N_aligned,
-            tile_inp_buf.dma_addr,
+            all_inp.dma_addr + t_idx * inp_tile_bytes,
             wbuf.dma_addr,
-            tile_out_buf.dma_addr,
+            all_out.dma_addr + t_idx * out_tile_bytes,
             fp16_output=True,
         )
-        dev.sync_to_device(regcmd_buf)
 
-        t = RknpuTask()
-        t.enable_mask = TASK_ENABLE_MASK
-        t.int_mask = TASK_INT_MASK
-        t.int_clear = TASK_INT_CLEAR
-        t.regcfg_amount = REGCFG_AMOUNT
-        t.regcmd_addr = regcmd_buf.dma_addr
-        task_buf.write_bytes(bytes(t))
-        dev.sync_to_device(task_buf)
+    # Patch PC chain between consecutive tiles
+    for t_idx in range(n_tiles - 1):
+        ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                            count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
+        patch_pc_chain(ops, regcmd_buf.dma_addr + (t_idx + 1) * REGCMD_BYTES)
 
-        dev.submit(task_buf, 0x1)
+    # Fill task structs
+    fill_tasks(task_buf, [regcmd_buf.dma_addr + t_idx * REGCMD_BYTES
+                          for t_idx in range(n_tiles)])
 
-        # Copy tile output into full output buffer
-        dev.sync_from_device(tile_out_buf)
-        tile_out_data = _gather_from_npu(dev, tile_out_buf, M_this, N,
-                                          N_aligned, Mp_this)
+    # Zero output, sync, single submit
+    all_out.zero(n_tiles * out_tile_bytes)
+    dev.sync_to_device(all_inp)
+    dev.sync_to_device(all_out)
+    dev.sync_to_device(regcmd_buf)
+    dev.sync_to_device(task_buf)
+    dev.submit(task_buf, 0x1, num_tasks=n_tiles)
+
+    # Gather all tile outputs into the full output buffer
+    dev.sync_from_device(all_out)
+    out_fp16_full = out_buf.as_np(np.float16, count=Mp * N_aligned)
+    out_fp16_full[:] = 0
+    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+        tile_out_data = _gather_from_npu_offset(
+            all_out, t_idx * out_tile_bytes,
+            M_this, N, N_aligned, Mp_tile)
         m_vals = np.arange(M_this).reshape(M_this, 1)
         n_vals = np.arange(N).reshape(1, N)
         full_idx = feature_index(N_aligned, Mp, 1, C2,
                                  n_vals + 1, (m_vals + m_off) + 1, 1)
         out_fp16_full[full_idx.ravel()] = tile_out_data.astype(np.float16).ravel()
 
-        dev.free(tile_inp_buf)
-        dev.free(tile_out_buf)
-        dev.free(regcmd_buf)
-        dev.free(task_buf)
+    dev.free(all_inp)
+    dev.free(all_out)
+    dev.free(regcmd_buf)
+    dev.free(task_buf)
 
     dev.sync_to_device(out_buf)
-    dev.free(wbuf)
+    if not (weight_bufs and weight_name in weight_bufs):
+        dev.free(wbuf)
 
     # Output shape: batch dims from input, last dim = N
     out_shape = (*nd_shape[:-1], N)
@@ -275,7 +391,7 @@ def _exec_matmul(dev, tensors, node, init_map):
     )
 
 
-def _exec_add(dev, tensors, node, init_map):
+def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
     """Execute Add on NPU: element-wise or broadcast bias."""
     a_name, b_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -294,34 +410,42 @@ def _exec_add(dev, tensors, node, init_map):
         a_info.npu_Mp = Mp
         a_info.state = TensorState.NPU
 
-    # Determine B
-    if b_name in init_map:
-        b_data = init_map[b_name].astype(np.float32)
+    # Determine B — check pre-scattered bias cache first
+    cached_bias = False
+    if bias_bufs and b_name in bias_bufs:
+        bias_buf = bias_bufs[b_name]
+        cached_bias = True
+        is_bias = True
+        is_same_shape = False
     else:
-        b_info = tensors[b_name]
-        if b_info.state == TensorState.CPU:
-            b_data = b_info.cpu_data
+        if b_name in init_map:
+            b_data = init_map[b_name].astype(np.float32)
         else:
-            b_data = None  # same-shape NPU tensor
+            b_info = tensors[b_name]
+            if b_info.state == TensorState.CPU:
+                b_data = b_info.cpu_data
+            else:
+                b_data = None  # same-shape NPU tensor
 
-    is_bias = (b_data is not None and b_data.ndim == 1 and b_data.shape[0] == N)
-    is_same_shape = (b_data is not None and b_data.size > 1
-                     and _as_2d(b_data.shape) == (M, N))
+        is_bias = (b_data is not None and b_data.ndim == 1
+                   and b_data.shape[0] == N)
+        is_same_shape = (b_data is not None and b_data.size > 1
+                         and _as_2d(b_data.shape) == (M, N))
 
-    if is_bias:
-        bias_buf = _scatter_bias(dev, b_data, N, N_aligned, Mp)
-    elif is_same_shape:
-        bias_buf = _scatter_to_npu(dev, b_data.reshape(M, N), M, N,
-                                   N_aligned, Mp)
-    elif b_data is None:
-        # B is already an NPU tensor (same-shape element-wise)
-        b_info_npu = tensors[b_name]
-        if b_info_npu.state != TensorState.NPU:
-            raise ValueError(f"Expected {b_name} in NPU format for ew add")
-        bias_buf = b_info_npu.npu_buf
-    else:
-        raise ValueError(
-            f"Unsupported Add shapes: A={a_info.shape}, B={b_data.shape}")
+        if is_bias:
+            bias_buf = _scatter_bias(dev, b_data, N, N_aligned, Mp)
+        elif is_same_shape:
+            bias_buf = _scatter_to_npu(dev, b_data.reshape(M, N), M, N,
+                                       N_aligned, Mp)
+        elif b_data is None:
+            b_info_npu = tensors[b_name]
+            if b_info_npu.state != TensorState.NPU:
+                raise ValueError(
+                    f"Expected {b_name} in NPU format for ew add")
+            bias_buf = b_info_npu.npu_buf
+        else:
+            raise ValueError(
+                f"Unsupported Add shapes: A={a_info.shape}, B={b_data.shape}")
 
     out_buf = dev.alloc(Mp * N_aligned * 2)
     out_fp16 = out_buf.as_np(np.float16, count=Mp * N_aligned)
@@ -357,7 +481,7 @@ def _exec_add(dev, tensors, node, init_map):
 
     dev.free(regcmd_buf)
     dev.free(task_buf)
-    if is_bias or is_same_shape:
+    if not cached_bias and (is_bias or is_same_shape):
         dev.free(bias_buf)
 
     tensors[out_name] = TensorInfo(
@@ -684,6 +808,41 @@ class CompiledGraph:
         # Pre-allocated buffers (freed on .free())
         self._alloc_bufs = []
 
+        # Pre-pack initializer weights for MatMul nodes
+        self._weight_bufs = {}
+        for node in self.nodes:
+            if node.op_type == 'MatMul' and node.input[1] in self.init_map:
+                w_name = node.input[1]
+                if w_name not in self._weight_bufs:
+                    W = self.init_map[w_name].astype(np.float32)
+                    K, N = W.shape
+                    self._weight_bufs[w_name] = prepare_weights_fp16(
+                        dev, W, K, N)
+
+        # Pre-scatter bias initializers for Add nodes
+        self._bias_bufs = {}
+        for node in self.nodes:
+            if node.op_type == 'Add' and node.input[1] in self.init_map:
+                b_name = node.input[1]
+                if b_name in self._bias_bufs:
+                    continue
+                b_data = self.init_map[b_name]
+                if b_data.ndim != 1:
+                    continue
+                # Determine M, N from first input shape
+                a_name = node.input[0]
+                if a_name not in self.shape_map:
+                    continue
+                a_shape = self.shape_map[a_name]
+                M_bias, N_bias = _as_2d(a_shape)
+                if b_data.shape[0] != N_bias:
+                    continue
+                Mp_bias = pad_m(M_bias)
+                N_aligned_bias = align_up(N_bias, 16)
+                self._bias_bufs[b_name] = _scatter_bias(
+                    dev, b_data.astype(np.float32), N_bias,
+                    N_aligned_bias, Mp_bias)
+
     def run(self, **inputs: np.ndarray) -> dict[str, np.ndarray]:
         """Execute the graph.
 
@@ -698,6 +857,7 @@ class CompiledGraph:
         """
         dev = self.dev
         tensors: dict[str, TensorInfo] = {}
+        self._dyn_weight_cache = {}
 
         # Seed with graph inputs (keep full N-D shape)
         for name, arr in inputs.items():
@@ -741,6 +901,15 @@ class CompiledGraph:
                 except Exception:
                     pass
 
+        # Free dynamic weight cache
+        for wbufs in self._dyn_weight_cache.values():
+            for wbuf in wbufs:
+                try:
+                    dev.free(wbuf)
+                except Exception:
+                    pass
+        self._dyn_weight_cache = {}
+
         return results
 
     def _exec_node(self, dev, tensors, node):
@@ -748,10 +917,11 @@ class CompiledGraph:
         op = node.op_type
 
         if op == 'MatMul':
-            _exec_matmul(dev, tensors, node, self.init_map)
+            _exec_matmul(dev, tensors, node, self.init_map,
+                         self._weight_bufs, self._dyn_weight_cache)
 
         elif op == 'Add':
-            _exec_add(dev, tensors, node, self.init_map)
+            _exec_add(dev, tensors, node, self.init_map, self._bias_bufs)
 
         elif op == 'Mul':
             kind = _classify_mul(node, self.init_map, tensors)
@@ -813,3 +983,15 @@ class CompiledGraph:
             except Exception:
                 pass
         self._alloc_bufs.clear()
+        for buf in self._weight_bufs.values():
+            try:
+                self.dev.free(buf)
+            except Exception:
+                pass
+        self._weight_bufs.clear()
+        for buf in self._bias_bufs.values():
+            try:
+                self.dev.free(buf)
+            except Exception:
+                pass
+        self._bias_bufs.clear()
