@@ -870,7 +870,7 @@ def _exec_reshape_cpu(dev, tensors, node, init_map):
     result = np.reshape(x, new_shape)
     tensors[node.output[0]] = TensorInfo(
         name=node.output[0], shape=result.shape,
-        state=TensorState.CPU, cpu_data=result.astype(np.float32),
+        state=TensorState.CPU, cpu_data=result,
     )
 
 
@@ -886,7 +886,7 @@ def _exec_transpose_cpu(dev, tensors, node, init_map):
     result = np.ascontiguousarray(result)
     tensors[node.output[0]] = TensorInfo(
         name=node.output[0], shape=result.shape,
-        state=TensorState.CPU, cpu_data=result.astype(np.float32),
+        state=TensorState.CPU, cpu_data=result,
     )
 
 
@@ -917,7 +917,7 @@ def _exec_split_cpu(dev, tensors, node, init_map):
         chunk = np.ascontiguousarray(chunks[i])
         tensors[out_name] = TensorInfo(
             name=out_name, shape=chunk.shape,
-            state=TensorState.CPU, cpu_data=chunk.astype(np.float32),
+            state=TensorState.CPU, cpu_data=chunk,
         )
 
 
@@ -936,7 +936,7 @@ def _exec_concat_cpu(dev, tensors, node, init_map):
     result = np.concatenate(arrays, axis=axis)
     tensors[node.output[0]] = TensorInfo(
         name=node.output[0], shape=result.shape,
-        state=TensorState.CPU, cpu_data=result.astype(np.float32),
+        state=TensorState.CPU, cpu_data=result,
     )
 
 
@@ -989,12 +989,18 @@ def _classify_mul(node, init_map, tensors):
         tensor_name = a_name
         if tensor_name in tensors and len(tensors[tensor_name].shape) > 3:
             return 'cpu'
-        return 'scalar'
+        # Only use NPU when input is already NPU-resident (avoids wasteful
+        # scatter→DPU→gather round-trip for tensors that are on CPU)
+        if tensor_name in tensors and tensors[tensor_name].state == TensorState.NPU:
+            return 'scalar'
+        return 'cpu'
     if a_name in init_map and init_map[a_name].size == 1:
         tensor_name = b_name
         if tensor_name in tensors and len(tensors[tensor_name].shape) > 3:
             return 'cpu'
-        return 'scalar'
+        if tensor_name in tensors and tensors[tensor_name].state == TensorState.NPU:
+            return 'scalar'
+        return 'cpu'
     # Check for same-shape runtime tensor * tensor (EW multiply on NPU)
     a_info = tensors.get(a_name)
     b_info = tensors.get(b_name)
@@ -1201,7 +1207,12 @@ class CompiledGraph:
             raise NotImplementedError(f"Unsupported ONNX op: {op}")
 
     def _exec_mul_cpu(self, dev, tensors, node):
-        """Fallback: Mul on CPU at FP16 precision (matching NPU semantics)."""
+        """Fallback: Mul on CPU.
+
+        For scalar × tensor, multiplies in float32 with the scalar rounded
+        to FP16 precision (avoids expensive array-wide FP16 conversion).
+        For tensor × tensor, uses full FP16 path for NPU semantics matching.
+        """
         a_info = tensors[node.input[0]]
         a = _ensure_cpu(dev, a_info)
 
@@ -1211,9 +1222,16 @@ class CompiledGraph:
         else:
             b = _ensure_cpu(dev, tensors[b_name])
 
-        a16 = a.astype(np.float16)
-        b16 = b.astype(np.float16)
-        result = (a16 * b16).astype(np.float32)
+        # Scalar × tensor: just cast scalar to FP16 precision, keep array in FP32
+        if b.size == 1:
+            result = a * float(np.float16(b.flat[0]))
+        elif a.size == 1:
+            result = float(np.float16(a.flat[0])) * b
+        else:
+            # Tensor × tensor: full FP16 path
+            a16 = a.astype(np.float16)
+            b16 = b.astype(np.float16)
+            result = (a16 * b16).astype(np.float32)
         tensors[node.output[0]] = TensorInfo(
             name=node.output[0], shape=result.shape,
             state=TensorState.CPU, cpu_data=result,
