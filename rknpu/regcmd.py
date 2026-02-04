@@ -20,6 +20,9 @@ import numpy as np
 REGCMD_COUNT = 112          # 64-bit register commands per CNA+DPU task
 REGCFG_AMOUNT = 108         # data commands (kernel adds 4 extra)
 
+REGCMD_COUNT_CONT = 16      # continuation M-tile: 12 data + 4 PC tail
+REGCFG_AMOUNT_CONT = 12     # data commands for continuation tile
+
 TASK_ENABLE_MASK = 0x000D   # CNA + DPU + PC
 TASK_INT_MASK = 0x0300      # DPU group 0+1
 TASK_INT_CLEAR = 0x1FFFF    # clear all
@@ -901,6 +904,115 @@ def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
         dpu.size_e_0 = 1
         dpu.surf_add = dpu.dst_surf_stride * 2
     gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+
+def gen_matmul_continuation_fp16(ops, M, K, N, input_dma, weights_dma,
+                                  output_dma, fp16_output=False,
+                                  sigmoid=False):
+    """Generate 16 register commands for a continuation M-tile (FP16).
+
+    Continuation tiles reuse the CBUF weight partition from the preceding
+    full tile via bit 13 of CNA_CBUF_CON0.  Only 12 registers are set
+    (plus 4 PC tail = 16 total).  The remaining hardware register state
+    persists from the prior PC-chained task.
+
+    Must be PC-chained after a ``gen_matmul_fp16`` task with identical
+    K, N, weight, precision, and stride-override settings.
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT_CONT (16)
+    M : int
+        Tile height (must match the M_tile used for all tiles).
+    K : int
+        Inner dimension (already aligned to 32).
+    N : int
+        Output channels (already aligned to 16).
+    input_dma : int
+        DMA address for this tile's input data.
+    weights_dma : int
+        DMA address for weights (same for all tiles).
+    output_dma : int
+        DMA address for this tile's output data.
+    fp16_output : bool
+        Must match the preceding full tile.
+    sigmoid : bool
+        Must match the preceding full tile.
+    """
+    pc = PREC_FP16_CFG
+    Mp = pad_m(M)
+
+    # Bank allocation (same logic as fill_matmul_descriptors)
+    fd_bytes = Mp * K * pc.elem_size
+    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if fd_banks > NPU_CBUF_BANKS - 1:
+        fd_banks = NPU_CBUF_BANKS - 1
+    weight_banks = NPU_CBUF_BANKS - fd_banks
+
+    # 0: CNA_CBUF_CON0 — bit 13 (0x2000) = reuse CBUF weights
+    v = ((weight_banks & 0xF) << 4) | (fd_banks & 0xF) | 0x2000
+    ops[0] = npuop(OP_REG_CNA, v, CNA_CBUF_CON0)
+
+    # 1: CNA_DCOMP_REGNUM
+    ops[1] = npuop(OP_REG_CNA, 0, CNA_DCOMP_REGNUM)
+
+    # 2: CNA_DCOMP_CTRL
+    ops[2] = npuop(OP_REG_CNA, 0, CNA_DCOMP_CTRL)
+
+    # 3: CNA_CONV_CON1 — precision + mode
+    v = ((pc.cna_precision & 0x7) << 7) | ((pc.cna_precision & 0x7) << 4) | DIRECT_CONV
+    ops[3] = npuop(OP_REG_CNA, v, CNA_CONV_CON1)
+
+    # 4: DPU_S_POINTER
+    s_pointer = 0x30 if sigmoid else 0x0E
+    ops[4] = npuop(OP_REG_DPU, s_pointer, DPU_S_POINTER)
+
+    # 5: CNA_FEATURE_DATA_ADDR — input DMA (varies per tile)
+    ops[5] = npuop(OP_REG_CNA, input_dma & 0xFFFFFFFF, CNA_FEATURE_DATA_ADDR)
+
+    # 6: CNA_FC_DATA_SIZE0 — (dma_width << 16) | dma_height
+    ops[6] = npuop(OP_REG_CNA, ((1 & 0x7FF) << 16) | (Mp & 0x7FF), CNA_FC_DATA_SIZE0)
+
+    # 7: CNA_FC_DATA_SIZE1 — dma_channel
+    ops[7] = npuop(OP_REG_CNA, K & 0xFFFF, CNA_FC_DATA_SIZE1)
+
+    # 8: CNA_DCOMP_ADDR0 — weight DMA address
+    ops[8] = npuop(OP_REG_CNA, weights_dma & 0xFFFFFFFF, CNA_DCOMP_ADDR0)
+
+    # 9: DPU_DST_BASE_ADD — output DMA (varies per tile)
+    ops[9] = npuop(OP_REG_DPU, output_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD)
+
+    # 10: DPU_WDMA_SIZE_0 — channel_wdma = N-1
+    ops[10] = npuop(OP_REG_DPU, (N - 1) & 0x1FFF, DPU_WDMA_SIZE_0)
+
+    # 11: DPU_WDMA_SIZE_1 — ((height_wdma << 16) | width_wdma)
+    v = (((Mp - 1) & 0x1FFF) << 16) | (0 & 0x1FFF)
+    ops[11] = npuop(OP_REG_DPU, v, DPU_WDMA_SIZE_1)
+
+    # PC tail (12-15)
+    ops[12] = npuop(OP_NONE, 0, 0)
+    ops[13] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS)
+    ops[14] = npuop(OP_40, 0, 0)
+    ops[15] = npuop(OP_ENABLE, PC_ENABLE_DPU | PC_ENABLE_CNA | PC_ENABLE,
+                    PC_OPERATION_ENABLE)
+
+
+def patch_pc_chain_cont(ops, next_dma_addr, next_regcfg_amount=REGCFG_AMOUNT_CONT):
+    """Patch PC tail of a continuation tile to chain to the next task.
+
+    Parameters
+    ----------
+    ops : numpy uint64 array (length REGCMD_COUNT_CONT)
+    next_dma_addr : int
+        Absolute DMA address of the next task's regcmd blob.
+    next_regcfg_amount : int
+        ``regcfg_amount`` of the next task.
+    """
+    pc_amt = (next_regcfg_amount + 4 + 1) // 2 - 1
+    ops[REGCFG_AMOUNT_CONT] = npuop(
+        OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[REGCFG_AMOUNT_CONT + 1] = npuop(
+        OP_REG_PC, pc_amt, PC_REGISTER_AMOUNTS)
 
 
 def gen_matmul_int8(ops, M, K, N, input_dma, weights_dma, output_dma,

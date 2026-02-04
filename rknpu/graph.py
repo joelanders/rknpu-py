@@ -31,11 +31,14 @@ from .regcmd import (
     REGCMD_COUNT_LUT_UPLOAD, TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
-    gen_matmul_fp16, gen_ew_op, gen_bs_mul,
+    gen_matmul_fp16,
+    gen_ew_op, gen_bs_mul,
     gen_lut_upload, gen_lut_execute,
     patch_pc_chain,
     pad_m,
-    npuop, OP_REG_PC, PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
+    npuop, OP_REG_PC, OP_REG_CNA, OP_REG_DPU,
+    PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
+    CNA_FEATURE_DATA_ADDR, DPU_DST_BASE_ADD,
 )
 from .compute import (
     align_up, prepare_weights_fp16, TASK_SIZE, fill_tasks,
@@ -478,7 +481,7 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
         inp_buf = _scatter_to_npu(dev, inp_cpu, M, K, K_aligned, Mp,
                                    pool=pool)
 
-    # M-tiling
+    # M-tiling with full tiles + DMA patching
     M_tile = _compute_m_tile(K_aligned)
     if M_tile > Mp:
         M_tile = Mp
@@ -492,42 +495,55 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     cna_surf = 4 * (Mp // 4 - 1)   # CNA input surface stride for full M
     dst_stride = Mp                  # DPU output surface stride for full M
 
+    # Full tiles with DMA patching: generate tile0 template, copy and patch for tiles 1+
     regcmd_buf = _alloc(n_tiles * REGCMD_BYTES)
 
-    # Generate regcmds with stride overrides
-    for t_idx in range(n_tiles):
-        m_off = t_idx * M_tile
-        M_this = min(M - m_off, M_tile)   # last tile may be shorter
+    # Tile 0: generate full 112-cmd task
+    M_this_0 = min(M, M_tile)
+    ops0 = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                         count=REGCMD_COUNT, offset=0)
+    gen_matmul_fp16(
+        ops0, M_this_0, K_aligned, N_aligned,
+        inp_buf.dma_addr, wbuf.dma_addr, out_buf.dma_addr,
+        fp16_output=True,
+        cna_surf_stride=cna_surf,
+        dst_surf_stride=dst_stride,
+    )
+
+    # Tiles 1+: copy tile0 and patch only DMA addresses
+    for t_idx in range(1, n_tiles):
+        # PC-chained tiles must all be M_tile rows, so the last tile is
+        # shifted back to end at Mp; the overlapping rows are recomputed
+        # with identical results.
+        m_off = min(t_idx * M_tile, Mp - M_tile)
+        tile_offset = t_idx * REGCMD_BYTES
+
+        # Copy tile0 template
+        ops_tile = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                                 count=REGCMD_COUNT, offset=tile_offset)
+        ops_tile[:] = ops0
+
+        # Patch DMA addresses (only 2 registers!)
         tile_inp_dma = inp_buf.dma_addr + m_off * C2 * 2
         tile_out_dma = out_buf.dma_addr + m_off * C2 * 2
-        ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
-                            count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
-        gen_matmul_fp16(
-            ops, M_this, K_aligned, N_aligned,
-            tile_inp_dma, wbuf.dma_addr, tile_out_dma,
-            fp16_output=True,
-            cna_surf_stride=cna_surf,
-            dst_surf_stride=dst_stride,
-        )
+        ops_tile[25] = npuop(OP_REG_CNA, tile_inp_dma & 0xFFFFFFFF, CNA_FEATURE_DATA_ADDR)
+        ops_tile[61] = npuop(OP_REG_DPU, tile_out_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD)
 
-    # Patch PC chain between consecutive tiles
+    # PC chain between tiles
     for t_idx in range(n_tiles - 1):
         ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                             count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
         patch_pc_chain(ops, regcmd_buf.dma_addr + (t_idx + 1) * REGCMD_BYTES)
 
     if batch is not None:
-        # Add tiles to batch — batch will handle PC chain to next op
         batch.needs_sync(inp_buf)
         batch.needs_sync(out_buf)
         batch.needs_sync(regcmd_buf)
         batch.add_cna_dpu(regcmd_buf, offset=0, count=n_tiles)
-        # Defer frees — batch still needs these DMA buffers until flush
         batch.defer_free(regcmd_buf)
         if not npu_direct:
             batch.defer_free(inp_buf)
     else:
-        # Immediate submit (backward compat)
         task_buf = _alloc(n_tiles * TASK_SIZE, MEM_TASK)
         fill_tasks(task_buf, [regcmd_buf.dma_addr + t_idx * REGCMD_BYTES
                               for t_idx in range(n_tiles)])
