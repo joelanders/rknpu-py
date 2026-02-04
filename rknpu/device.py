@@ -397,7 +397,8 @@ class Device:
 
     # -- task submission ---------------------------------------------------
 
-    def submit(self, task_buf, core_mask, num_tasks=1):
+    def submit(self, task_buf, core_mask, num_tasks=1, task_start=0,
+               flags=None, timeout=1000):
         """Submit a task to the NPU.
 
         Parameters
@@ -408,11 +409,17 @@ class Device:
             1=core0, 2=core1, 4=core2, 7=all three.
         num_tasks : int
             Number of ``RknpuTask`` entries in the buffer.
+        task_start : int
+            Index of the first task in the buffer (default 0).
+        flags : int or None
+            Submit flags.  ``None`` → ``JOB_PC | JOB_BLOCK | JOB_PINGPONG``.
+        timeout : int
+            Timeout in milliseconds (default 1000).
         """
         sub = RknpuSubmit()
-        sub.flags = JOB_PC | JOB_BLOCK | JOB_PINGPONG
-        sub.timeout = 1000
-        sub.task_start = 0
+        sub.flags = flags if flags is not None else (JOB_PC | JOB_BLOCK | JOB_PINGPONG)
+        sub.timeout = timeout
+        sub.task_start = task_start
         sub.task_number = num_tasks
         sub.task_counter = 0
         sub.task_obj_addr = task_buf.obj_addr
@@ -428,7 +435,7 @@ class Device:
         # Assign tasks to cores.
         if core_mask in (1, 2, 4):
             core_idx = {1: 0, 2: 1, 4: 2}[core_mask]
-            sub.subcore_task[core_idx].task_start = 0
+            sub.subcore_task[core_idx].task_start = task_start
             sub.subcore_task[core_idx].task_number = num_tasks
         else:
             # Multi-core: distribute tasks across active cores.
@@ -436,7 +443,7 @@ class Device:
             count = len(active)
             per_core = num_tasks // count
             remainder = num_tasks % count
-            offset = 0
+            offset = task_start
             for i, core_idx in enumerate(active):
                 n = per_core + (1 if i < remainder else 0)
                 sub.subcore_task[core_idx].task_start = offset
