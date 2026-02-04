@@ -18,13 +18,19 @@ Quick start::
         dev.free(wbuf)
 """
 from .device import Device, Buffer, MEM_DEFAULT, MEM_TASK
-from .layout import feature_index, weight_index_fp16, weight_index_int8
+from .layout import (
+    feature_index, weight_index_fp16, weight_index_int8,
+    weight_index_bf16, weight_index_int16,
+)
 from .regcmd import pad_m, patch_pc_chain, REGCMD_COUNT, REGCMD_COUNT_PPU, REGCMD_COUNT_EW
 from .compute import (
     MatmulContext,
     matmul_f32,
     matmul_fp16,
     matmul_int8,
+    matmul_bf16,
+    matmul_int16,
+    matmul_int8_requant,
     linear_f32,
     linear_npu_f32,
     elementwise_add_f32,
@@ -35,6 +41,8 @@ from .compute import (
     tanh_f32,
     gelu_f32,
     prepare_weights_fp16,
+    prepare_weights_bf16,
+    prepare_weights_int16,
     conv2d_f32,
     prepare_conv2d_weights_fp16,
     pool_f32,
@@ -44,14 +52,16 @@ from .jit import CapturedJit, CPURunner, NPURunner, ExecItem
 __all__ = [
     "Device", "Buffer", "MEM_DEFAULT", "MEM_TASK",
     "feature_index", "weight_index_fp16", "weight_index_int8",
+    "weight_index_bf16", "weight_index_int16",
     "pad_m", "patch_pc_chain",
     "MatmulContext",
     "matmul_f32", "matmul_fp16", "matmul_int8",
+    "matmul_bf16", "matmul_int16", "matmul_int8_requant",
     "linear_f32", "linear_npu_f32",
     "elementwise_add_f32", "elementwise_mul_f32",
     "elementwise_add_vec_f32", "elementwise_mul_vec_f32",
     "scalar_mul_f32", "tanh_f32", "gelu_f32",
-    "prepare_weights_fp16",
+    "prepare_weights_fp16", "prepare_weights_bf16", "prepare_weights_int16",
     "conv2d_f32", "prepare_conv2d_weights_fp16",
     "pool_f32",
     "CapturedJit", "CPURunner", "NPURunner", "ExecItem",

@@ -56,3 +56,9 @@ def weight_index_int8(C, k, c):
     cpg = (c - 1) // 32
     base = (cpg * 32) * 32 + kpg * 32 * C
     return base + (c - 1) % 32 + ((k - 1) % 32) * 32
+
+
+# BF16 and INT16 use the same tile layout as FP16 (16 kernels x 32 channels,
+# 2 bytes per element).
+weight_index_bf16 = weight_index_fp16
+weight_index_int16 = weight_index_fp16

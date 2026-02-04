@@ -12,6 +12,8 @@ from tests.test_layout import run_all as layout
 from tests.test_validation import run_all as validation
 from tests.test_matmul_fp16 import run_all as matmul_fp16
 from tests.test_matmul_int8 import run_all as matmul_int8
+from tests.test_matmul_bf16 import run_all as matmul_bf16
+from tests.test_matmul_int16 import run_all as matmul_int16
 from tests.test_matmul_context import run_all as matmul_context
 from tests.test_linear import run_all as linear
 from tests.test_elementwise import run_all as elementwise
@@ -33,6 +35,12 @@ ok &= matmul_fp16()
 close_device()
 
 ok &= matmul_int8()
+close_device()
+
+ok &= matmul_bf16()
+close_device()
+
+ok &= matmul_int16()
 close_device()
 
 ok &= matmul_context()

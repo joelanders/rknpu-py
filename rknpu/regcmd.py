@@ -260,7 +260,9 @@ PC_ENABLE_PPU = 0x10
 # ---------------------------------------------------------------------------
 
 PREC_INT8 = 0
+PREC_INT16 = 1
 PREC_FLOAT16 = 2
+PREC_BFLOAT16 = 3
 PREC_INT32 = 4
 PREC_FLOAT32 = 5
 
@@ -294,6 +296,18 @@ PREC_I8_CFG = PrecisionConfig(
     cna_precision=PREC_INT8, out_precision=PREC_INT32,
     elem_size=1, k_align=64, n_align=32, c2_divisor=64,
     core_qd_en=0, size_e=7, surf_multiplier=8,
+)
+
+PREC_BF16_CFG = PrecisionConfig(
+    cna_precision=PREC_BFLOAT16, out_precision=PREC_FLOAT32,
+    elem_size=2, k_align=32, n_align=16, c2_divisor=32,
+    core_qd_en=1, size_e=3, surf_multiplier=4,
+)
+
+PREC_INT16_CFG = PrecisionConfig(
+    cna_precision=PREC_INT16, out_precision=PREC_FLOAT32,
+    elem_size=2, k_align=32, n_align=16, c2_divisor=32,
+    core_qd_en=1, size_e=3, surf_multiplier=4,
 )
 
 # ---------------------------------------------------------------------------
@@ -331,6 +345,11 @@ class CnaDesc:
     cvt_scale1: int = 0
     cvt_scale2: int = 0
     cvt_scale3: int = 0
+    cvt_offset0: int = 0
+    cvt_offset1: int = 0
+    cvt_offset2: int = 0
+    cvt_offset3: int = 0
+    cvt_truncate: int = 0
     fc_skip_en: int = 0
     data_offset: int = 0
     pad_left: int = 0
@@ -356,6 +375,8 @@ class CoreDesc:
     dataout_height: int = 0
     dataout_width: int = 0
     dataout_channel: int = 0
+    clip_truncate: int = 0
+    clip_round_type: int = 0
 
 
 @dataclass
@@ -393,7 +414,10 @@ class DpuDesc:
     ew_op_cvt_bypass: int = 1
     ew_relu_bypass: int = 1
     fp32tofp16_en: int = 0
+    out_cvt_offset: int = 0
     out_cvt_scale: int = 1
+    out_cvt_shift: int = 0
+    out_cvt_type: int = 0
     surf_add: int = 0
 
 
@@ -479,13 +503,16 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
 
     ops[16] = npuop(OP_REG_CNA, cna.data_entries & 0x1FFF, CNA_CBUF_CON1)
 
-    v = ((cna.data_sign & 0x1) << 3) | ((cna.cvt_type & 0x1) << 1) | (cna.cvt_bypass & 0x1)
+    v = (((cna.cvt_truncate & 0x3F) << 4)
+         | ((cna.data_sign & 0x1) << 3)
+         | ((cna.cvt_type & 0x1) << 1)
+         | (cna.cvt_bypass & 0x1))
     ops[17] = npuop(OP_REG_CNA, v, CNA_CVT_CON0)
 
-    ops[18] = npuop(OP_REG_CNA, (cna.cvt_scale0 & 0xFFFF) << 16, CNA_CVT_CON1)
-    ops[19] = npuop(OP_REG_CNA, (cna.cvt_scale1 & 0xFFFF) << 16, CNA_CVT_CON2)
-    ops[20] = npuop(OP_REG_CNA, (cna.cvt_scale2 & 0xFFFF) << 16, CNA_CVT_CON3)
-    ops[21] = npuop(OP_REG_CNA, (cna.cvt_scale3 & 0xFFFF) << 16, CNA_CVT_CON4)
+    ops[18] = npuop(OP_REG_CNA, ((cna.cvt_scale0 & 0xFFFF) << 16) | (cna.cvt_offset0 & 0xFFFF), CNA_CVT_CON1)
+    ops[19] = npuop(OP_REG_CNA, ((cna.cvt_scale1 & 0xFFFF) << 16) | (cna.cvt_offset1 & 0xFFFF), CNA_CVT_CON2)
+    ops[20] = npuop(OP_REG_CNA, ((cna.cvt_scale2 & 0xFFFF) << 16) | (cna.cvt_offset2 & 0xFFFF), CNA_CVT_CON3)
+    ops[21] = npuop(OP_REG_CNA, ((cna.cvt_scale3 & 0xFFFF) << 16) | (cna.cvt_offset3 & 0xFFFF), CNA_CVT_CON4)
 
     ops[22] = npuop(OP_REG_CNA, cna.fc_skip_en & 0x1, CNA_FC_CON0)
     ops[23] = npuop(OP_REG_CNA, cna.data_offset & 0x1FFFF, CNA_FC_CON1)
@@ -526,7 +553,8 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[54] = npuop(OP_REG_CORE, v, CORE_DATAOUT_SIZE_0)
 
     ops[55] = npuop(OP_REG_CORE, core.dataout_channel & 0xFFFF, CORE_DATAOUT_SIZE_1)
-    ops[56] = npuop(OP_REG_CORE, 0, CORE_CLIP_TRUNCATE)
+    v = ((core.clip_round_type & 0x1) << 6) | (core.clip_truncate & 0x1F)
+    ops[56] = npuop(OP_REG_CORE, v, CORE_CLIP_TRUNCATE)
     ops[57] = npuop(OP_REG_CORE, 0, CORE_3030)
 
     # ---- DPU configuration (ops[58..107]) ----
@@ -583,10 +611,10 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[82] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP)
 
     # Output conversion
-    ops[83] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_OFFSET)
+    ops[83] = npuop(OP_REG_DPU, dpu.out_cvt_offset & 0xFFFFFFFF, DPU_OUT_CVT_OFFSET)
     v = ((dpu.fp32tofp16_en & 0x1) << 16) | (dpu.out_cvt_scale & 0xFFFF)
     ops[84] = npuop(OP_REG_DPU, v, DPU_OUT_CVT_SCALE)
-    ops[85] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_SHIFT)
+    ops[85] = npuop(OP_REG_DPU, ((dpu.out_cvt_type & 0x1) << 6) | (dpu.out_cvt_shift & 0x3F), DPU_OUT_CVT_SHIFT)
 
     # EW operand values (all zero)
     for i, reg in enumerate(range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4)):
@@ -802,10 +830,123 @@ def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
 
 def gen_matmul_int8(ops, M, K, N, input_dma, weights_dma, output_dma,
                     relu=False):
-    """Generate 112 register commands for INT8 matmul."""
+    """Generate 112 register commands for INT8 matmul.
+
+    Output is always INT32.  Zero-point subtraction is handled in software
+    (the CNA input converter does not appear to function for INT8 on this
+    hardware — both bypass=0 and bypass=1 produce identical results).
+    """
     cna, core, dpu = fill_matmul_descriptors(
         M, K, N, input_dma, weights_dma, output_dma, relu, PREC_I8_CFG,
     )
+    gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+
+def gen_matmul_bf16(ops, M, K, N, input_dma, weights_dma, output_dma,
+                    fp16_output=False, relu=False):
+    """Generate 112 register commands for BF16 matmul.
+
+    BF16 x BF16 -> FP32 (or BF16 if fp16_output=True).
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT
+    M, K, N : int
+        Matmul dimensions (K should be aligned to 32).
+    fp16_output : bool
+        If True, output is BF16 instead of FP32.
+    relu : bool
+        Fuse ReLU activation.
+    """
+    cna, core, dpu = fill_matmul_descriptors(
+        M, K, N, input_dma, weights_dma, output_dma, relu, PREC_BF16_CFG,
+    )
+    if fp16_output:
+        dpu.out_precision = PREC_BFLOAT16
+        dpu.fp32tofp16_en = 1
+        dpu.size_e_2 = 1
+        dpu.size_e_1 = 1
+        dpu.size_e_0 = 1
+        dpu.surf_add = dpu.dst_surf_stride * 2
+    gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+
+def gen_matmul_int16(ops, M, K, N, input_dma, weights_dma, output_dma,
+                     relu=False):
+    """Generate 112 register commands for INT16 matmul.
+
+    INT16 x INT16 -> INT32.
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT
+    M, K, N : int
+        Matmul dimensions (K should be aligned to 32).
+    relu : bool
+        Fuse ReLU activation.
+    """
+    cna, core, dpu = fill_matmul_descriptors(
+        M, K, N, input_dma, weights_dma, output_dma, relu, PREC_INT16_CFG,
+    )
+    gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+
+def gen_matmul_int8_requant(ops, M, K, N, input_dma, weights_dma, output_dma,
+                            truncate=0, round_type=0,
+                            out_offset=0, out_scale=1, out_shift=0,
+                            relu=False):
+    """Generate 112 register commands for INT8 matmul with INT8 output requantization.
+
+    NOTE: This function is currently unused — matmul_int8_requant() uses the
+    tested matmul_int8 path (INT32 output) with CPU-side requantization.
+    Kept for future use once INT8 output surface configuration is validated
+    with codebook traces.
+
+    The full pipeline is:
+    INT8 input x INT8 weight -> INT32 accumulator
+    -> clip_truncate (right-shift by *truncate* bits)
+    -> DPU out_cvt (offset/scale/shift)
+    -> INT8 output
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT
+    truncate : int
+        5-bit right-shift applied to the INT32 accumulator (0-31).
+    round_type : int
+        Rounding mode for truncation (0=truncate, 1=round).
+    out_offset : int
+        Output converter offset (signed 32-bit).
+    out_scale : int
+        Output converter scale (16-bit unsigned).
+    out_shift : int
+        Output converter right-shift (6-bit).
+    relu : bool
+        Fuse ReLU activation.
+    """
+    cna, core, dpu = fill_matmul_descriptors(
+        M, K, N, input_dma, weights_dma, output_dma, relu, PREC_I8_CFG,
+    )
+    # Override output to INT8
+    dpu.out_precision = PREC_INT8
+    dpu.size_e_2 = 0
+    dpu.size_e_1 = 0
+    dpu.size_e_0 = 0
+    dpu.surf_add = dpu.dst_surf_stride * 1
+
+    # CORE clip_truncate
+    core.clip_truncate = truncate & 0x1F
+    core.clip_round_type = round_type & 0x1
+
+    # DPU output converter
+    dpu.out_cvt_offset = out_offset
+    dpu.out_cvt_scale = out_scale
+    dpu.out_cvt_shift = out_shift
+
+    # NOTE: CNA input converter for zero-point does not function for INT8
+    # on this hardware (both bypass=0 and bypass=1 produce identical results).
+    # Zero-point is handled in software by matmul_int8 / matmul_int8_requant.
+
     gen_cna_dpu_regcmds(ops, cna, core, dpu)
 
 

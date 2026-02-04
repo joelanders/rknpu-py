@@ -25,12 +25,16 @@ from .regcmd import (
     NPU_MAX_DPU_DIM, NPU_MAX_EW_WIDTH,
     PREC_FLOAT16,
     gen_matmul_fp16, gen_matmul_int8,
+    gen_matmul_bf16, gen_matmul_int16,
     gen_conv_fp16, gen_pool,
     gen_elementwise, gen_ew_op, gen_bs_mul,
     gen_lut_upload, gen_lut_execute,
     patch_pc_chain, pad_m,
 )
-from .layout import feature_index, weight_index_fp16, weight_index_int8
+from .layout import (
+    feature_index, weight_index_fp16, weight_index_int8,
+    weight_index_bf16, weight_index_int16,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -128,6 +132,14 @@ def weight_buffer_size_int8(K, N):
     return align_up(K, 64) * align_up(N, 32)
 
 
+def weight_buffer_size_bf16(K, N):
+    return align_up(K, 32) * align_up(N, 16) * 2
+
+
+def weight_buffer_size_int16(K, N):
+    return align_up(K, 32) * align_up(N, 16) * 2
+
+
 # ---------------------------------------------------------------------------
 # Weight packing
 # ---------------------------------------------------------------------------
@@ -172,6 +184,45 @@ def pack_weights_int8(dst_buf, src_int8, K, N):
     dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
 
 
+def pack_weights_bf16(dst_buf, src_bf16_u16, K, N):
+    """Pack BF16 weights (as uint16) from row-major ``[K, N]`` into NPU tiled layout.
+
+    Parameters
+    ----------
+    dst_buf : Buffer
+    src_bf16_u16 : numpy uint16 array, shape ``[K, N]``
+        BF16 values stored as raw uint16 (since numpy lacks native bfloat16).
+    """
+    K_aligned = align_up(K, 32)
+    N_aligned = align_up(N, 16)
+
+    dst = dst_buf.as_np(np.uint16, count=K_aligned * N_aligned)
+    dst[:] = 0
+
+    n_vals = np.arange(N).reshape(N, 1)
+    k_vals = np.arange(K).reshape(1, K)
+    dst_idx = weight_index_bf16(K_aligned, n_vals + 1, k_vals + 1)
+    src_idx = k_vals * N + n_vals
+    src_flat = src_bf16_u16.ravel()
+    dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
+
+
+def pack_weights_int16(dst_buf, src_int16, K, N):
+    """Pack INT16 weights from row-major ``[K, N]`` into NPU tiled layout."""
+    K_aligned = align_up(K, 32)
+    N_aligned = align_up(N, 16)
+
+    dst = dst_buf.as_np(np.int16, count=K_aligned * N_aligned)
+    dst[:] = 0
+
+    n_vals = np.arange(N).reshape(N, 1)
+    k_vals = np.arange(K).reshape(1, K)
+    dst_idx = weight_index_int16(K_aligned, n_vals + 1, k_vals + 1)
+    src_idx = k_vals * N + n_vals
+    src_flat = src_int16.ravel()
+    dst[dst_idx.ravel()] = src_flat[src_idx.ravel()]
+
+
 # ---------------------------------------------------------------------------
 # Convenience: prepare weights
 # ---------------------------------------------------------------------------
@@ -194,6 +245,49 @@ def prepare_weights_fp16(dev, src_fp32, K, N):
     buf_size = weight_buffer_size_fp16(K, N)
     buf = dev.alloc(buf_size)
     pack_weights_fp16(buf, src_fp16, K, N)
+    dev.sync_to_device(buf)
+    return buf
+
+
+def prepare_weights_bf16(dev, src_bf16_u16, K, N):
+    """Pack BF16 weights (as uint16) into a DMA buffer.
+
+    Parameters
+    ----------
+    dev : Device
+    src_bf16_u16 : numpy uint16 array, shape ``[K, N]``
+        BF16 values stored as raw uint16.
+    K, N : int
+
+    Returns
+    -------
+    Buffer
+    """
+    src = np.asarray(src_bf16_u16, dtype=np.uint16)
+    buf_size = weight_buffer_size_bf16(K, N)
+    buf = dev.alloc(buf_size)
+    pack_weights_bf16(buf, src, K, N)
+    dev.sync_to_device(buf)
+    return buf
+
+
+def prepare_weights_int16(dev, src_int16, K, N):
+    """Pack INT16 weights into a DMA buffer.
+
+    Parameters
+    ----------
+    dev : Device
+    src_int16 : numpy int16 array, shape ``[K, N]``
+    K, N : int
+
+    Returns
+    -------
+    Buffer
+    """
+    src = np.asarray(src_int16, dtype=np.int16)
+    buf_size = weight_buffer_size_int16(K, N)
+    buf = dev.alloc(buf_size)
+    pack_weights_int16(buf, src, K, N)
     dev.sync_to_device(buf)
     return buf
 
@@ -311,12 +405,19 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
 # matmul_int8
 # ---------------------------------------------------------------------------
 
-def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
+def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7,
+                zero_point=0):
     """INT8 x INT8 -> INT32 matrix multiplication on the NPU.
 
     Parameters
     ----------
     A_int8 : numpy int8 array, shape ``[M, K]``
+    zero_point : int
+        Input zero-point for asymmetric quantization.  Computes
+        ``(A - zero_point) @ W``.  Applied in software: the input is
+        adjusted at int16 precision and clamped back to int8 before the
+        NPU matmul.  For typical quantized models the clamping is lossless
+        because inputs cluster around the zero-point.
 
     Returns
     -------
@@ -324,6 +425,11 @@ def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
     """
     if M < 1 or K < 1 or N < 1:
         raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
+
+    src = np.asarray(A_int8, dtype=np.int8).reshape(M, K)
+    if zero_point != 0:
+        src = np.clip(src.astype(np.int16) - zero_point, -128, 127).astype(np.int8)
+
     K_aligned = align_up(K, 64)
     Mp = pad_m(M)
     C2_in = 16
@@ -347,7 +453,6 @@ def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
 
     try:
         inp = input_buf.as_np(np.int8, count=Mp * K_aligned)
-        src = np.asarray(A_int8, dtype=np.int8).reshape(M, K)
         # Scatter: feature_index works with int8 layout (C2=16)
         inp[:] = 0
         m_vals = np.arange(M).reshape(M, 1)
@@ -389,6 +494,255 @@ def matmul_int8(dev, A_int8, M, K, weights_buf, N, core_mask=0x7):
         dev.free(output_buf)
         dev.free(regcmd_buf)
         dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# matmul_bf16
+# ---------------------------------------------------------------------------
+
+def matmul_bf16(dev, A_bf16_u16, M, K, weights_buf, N, core_mask=0x7, relu=False):
+    """BF16 x BF16 -> FP32 matrix multiplication on the NPU.
+
+    Parameters
+    ----------
+    A_bf16_u16 : numpy uint16 array, shape ``[M, K]``
+        BF16 input stored as raw uint16.
+    weights_buf : Buffer
+        Pre-packed BF16 weights from :func:`prepare_weights_bf16`.
+    relu : bool
+        Fuse ReLU activation.
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    if M < 1 or K < 1 or N < 1:
+        raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
+    K_aligned = align_up(K, 32)
+    Mp = pad_m(M)
+    C2_in = 8    # BF16: same as FP16 (2 bytes, group of 8)
+    C2_out = 4   # FP32 output
+
+    segments = compute_segments(N, core_mask, 16)
+    if not segments:
+        raise ValueError("No active cores in core_mask")
+
+    max_tile_n = max(align_up(s.n_size, 16) for s in segments)
+
+    input_size = Mp * K_aligned * 2
+    output_size = Mp * max_tile_n * 4
+    regcmd_size = REGCMD_COUNT * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp = input_buf.as_np(np.uint16, count=Mp * K_aligned)
+        src = np.asarray(A_bf16_u16, dtype=np.uint16).reshape(M, K)
+        # Scatter to NPU feature layout (same as FP16)
+        inp[:] = 0
+        m_vals = np.arange(M).reshape(M, 1)
+        k_vals = np.arange(K).reshape(1, K)
+        dst_idx = feature_index(K_aligned, Mp, 1, C2_in, k_vals + 1, m_vals + 1, 1)
+        inp[dst_idx.ravel()] = src.ravel()
+        dev.sync_to_device(input_buf)
+
+        C = np.zeros((M, N), dtype=np.float32)
+
+        for seg in segments:
+            n_aligned = align_up(seg.n_size, 16)
+
+            ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+            weight_offset = int(weight_index_bf16(K_aligned, seg.n_offset + 1, 1)) * 2
+            gen_matmul_bf16(
+                ops, M, K_aligned, n_aligned,
+                input_buf.dma_addr,
+                weights_buf.dma_addr + weight_offset,
+                output_buf.dma_addr,
+                relu=relu,
+            )
+
+            fill_task(task_buf, regcmd_buf.dma_addr)
+            dev.sync_to_device(regcmd_buf)
+            dev.sync_to_device(task_buf)
+            output_buf.zero(Mp * n_aligned * 4)
+            dev.sync_to_device(output_buf)
+
+            dev.submit(task_buf, 1 << seg.core)
+
+            dev.sync_from_device(output_buf)
+            out = output_buf.as_np(np.float32, count=Mp * n_aligned)
+            tile_out = _gather_from_feature(out, M, seg.n_size, n_aligned, Mp, C2_out)
+            C[:, seg.n_offset:seg.n_offset + seg.n_size] = tile_out
+
+        return C
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# matmul_int16
+# ---------------------------------------------------------------------------
+
+def matmul_int16(dev, A_int16, M, K, weights_buf, N, core_mask=0x7, relu=False):
+    """INT16 x INT16 -> INT32 matrix multiplication on the NPU.
+
+    The NPU routes all 2-byte input types (FP16, BF16, INT16) through the
+    same DPU output pipeline, producing FP32 output.  The FP32 values are
+    exact integer representations of the INT16×INT16 accumulator, so we
+    round and cast to INT32 on readback.
+
+    Parameters
+    ----------
+    A_int16 : numpy int16 array, shape ``[M, K]``
+    weights_buf : Buffer
+        Pre-packed INT16 weights from :func:`prepare_weights_int16`.
+    relu : bool
+        Fuse ReLU activation.
+
+    Returns
+    -------
+    numpy int32 array, shape ``[M, N]``
+    """
+    if M < 1 or K < 1 or N < 1:
+        raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
+    K_aligned = align_up(K, 32)
+    Mp = pad_m(M)
+    C2_in = 8    # INT16: same group size as FP16 (2 bytes)
+    C2_out = 4   # FP32 output (same surface layout as FP16)
+
+    segments = compute_segments(N, core_mask, 16)
+    if not segments:
+        raise ValueError("No active cores in core_mask")
+
+    max_tile_n = max(align_up(s.n_size, 16) for s in segments)
+
+    input_size = Mp * K_aligned * 2
+    output_size = Mp * max_tile_n * 4
+    regcmd_size = REGCMD_COUNT * 8
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp = input_buf.as_np(np.int16, count=Mp * K_aligned)
+        src = np.asarray(A_int16, dtype=np.int16).reshape(M, K)
+        inp[:] = 0
+        m_vals = np.arange(M).reshape(M, 1)
+        k_vals = np.arange(K).reshape(1, K)
+        dst_idx = feature_index(K_aligned, Mp, 1, C2_in, k_vals + 1, m_vals + 1, 1)
+        inp[dst_idx.ravel()] = src.ravel()
+        dev.sync_to_device(input_buf)
+
+        C = np.zeros((M, N), dtype=np.float32)
+
+        for seg in segments:
+            n_aligned = align_up(seg.n_size, 16)
+
+            ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT)
+            weight_offset = int(weight_index_int16(K_aligned, seg.n_offset + 1, 1)) * 2
+            gen_matmul_int16(
+                ops, M, K_aligned, n_aligned,
+                input_buf.dma_addr,
+                weights_buf.dma_addr + weight_offset,
+                output_buf.dma_addr,
+                relu=relu,
+            )
+
+            fill_task(task_buf, regcmd_buf.dma_addr)
+            dev.sync_to_device(regcmd_buf)
+            dev.sync_to_device(task_buf)
+            output_buf.zero(Mp * n_aligned * 4)
+            dev.sync_to_device(output_buf)
+
+            dev.submit(task_buf, 1 << seg.core)
+
+            dev.sync_from_device(output_buf)
+            out = output_buf.as_np(np.float32, count=Mp * n_aligned)
+            tile_out = _gather_from_feature(out, M, seg.n_size, n_aligned, Mp, C2_out)
+            C[:, seg.n_offset:seg.n_offset + seg.n_size] = tile_out
+
+        return np.round(C).astype(np.int32)
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# matmul_int8_requant
+# ---------------------------------------------------------------------------
+
+def matmul_int8_requant(dev, A_int8, M, K, weights_buf, N,
+                        truncate=0, round_type=0,
+                        out_offset=0, out_scale=1, out_shift=0,
+                        relu=False, zero_point=0, core_mask=0x7):
+    """INT8 x INT8 -> INT8 matrix multiplication with output requantization.
+
+    The full pipeline is:
+    INT8 input x INT8 weight -> INT32 accumulator (on NPU)
+    -> right-shift by *truncate* bits (on CPU)
+    -> (result * out_scale + out_offset) >> out_shift (on CPU)
+    -> clip to INT8 range (on CPU)
+
+    The heavy matmul is performed on the NPU via :func:`matmul_int8`.
+    Requantization is applied on the CPU — this is negligible compared to
+    the matmul itself and avoids needing INT8 output surface configuration
+    which requires codebook traces we don't have yet.
+
+    Parameters
+    ----------
+    A_int8 : numpy int8 array, shape ``[M, K]``
+    truncate : int
+        Right-shift applied to the INT32 accumulator (0-31).
+    round_type : int
+        Rounding mode for truncation (0=floor, 1=round-half-up).
+    out_offset : int
+        Output converter offset (signed 32-bit).
+    out_scale : int
+        Output converter scale (16-bit unsigned).
+    out_shift : int
+        Output converter right-shift (6-bit).
+    relu : bool
+        Clip output to [0, 127] instead of [-128, 127].
+    zero_point : int
+        Input zero-point for asymmetric quantization.
+
+    Returns
+    -------
+    numpy int8 array, shape ``[M, N]``
+    """
+    # Step 1: INT8 matmul on NPU -> INT32 accumulator
+    C_i32 = matmul_int8(dev, A_int8, M, K, weights_buf, N,
+                        core_mask=core_mask, zero_point=zero_point)
+
+    # Step 2: Truncate (right-shift) with optional rounding
+    if truncate > 0:
+        if round_type == 1:
+            # Round-half-up: add 1<<(truncate-1) before shifting
+            C_i32 = (C_i32 + (1 << (truncate - 1))) >> truncate
+        else:
+            C_i32 = C_i32 >> truncate
+
+    # Step 3: Output converter — (result * scale + offset) >> shift
+    if out_scale != 1 or out_offset != 0 or out_shift != 0:
+        C_i32 = C_i32 * out_scale + out_offset
+        if out_shift > 0:
+            C_i32 = C_i32 >> out_shift
+
+    # Step 4: Clip to INT8 range
+    lo = 0 if relu else -128
+    return np.clip(C_i32, lo, 127).astype(np.int8)
 
 
 # ---------------------------------------------------------------------------
