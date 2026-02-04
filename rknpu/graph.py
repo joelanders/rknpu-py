@@ -30,11 +30,9 @@ from .regcmd import (
     REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     REGCMD_COUNT_LUT_UPLOAD, TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
-    NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     gen_matmul_fp16,
     gen_ew_op, gen_bs_mul,
     gen_lut_upload, gen_lut_execute,
-    patch_pc_chain,
     pad_m,
     npuop, OP_REG_PC, OP_REG_CNA, OP_REG_DPU,
     PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
@@ -44,6 +42,7 @@ from .compute import (
     align_up, prepare_weights_fp16, TASK_SIZE, fill_tasks,
     fill_ew_task, fill_lut_upload_task,
 )
+from .tiling import MTilingStrategy, apply_pc_chaining
 from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
 
 # ---------------------------------------------------------------------------
@@ -259,24 +258,6 @@ def _as_2d(shape):
     return (int(np.prod(shape[:-1])), shape[-1])
 
 
-def _compute_m_tile(K_aligned):
-    """Maximum M_tile that fits in CBUF for given K_aligned (FP16)."""
-    min_wb = ((32 * K_aligned + NPU_CBUF_BANK_SIZE // 2)
-              + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
-    if min_wb < 1:
-        min_wb = 1
-    max_fd_banks = NPU_CBUF_BANKS - min_wb
-    if max_fd_banks > NPU_CBUF_BANKS - 1:
-        max_fd_banks = NPU_CBUF_BANKS - 1
-    if max_fd_banks < 1:
-        max_fd_banks = 1
-    max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
-    m_tile = (max_pad_m // 4) * 4
-    if m_tile < 4:
-        m_tile = 4
-    return m_tile
-
-
 def _scatter_to_npu(dev, data_f32, M, C, C_aligned, Mp, pool=None):
     """Scatter row-major [M, C] FP32 to NPU tiled [C_aligned/8, Mp, 1, 8] FP16.
 
@@ -411,10 +392,9 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
                             all_out.dma_addr + i * out_tile_bytes,
                             fp16_output=True)
 
-        for i in range(n_batch - 1):
-            ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
-                                count=REGCMD_COUNT, offset=i * REGCMD_BYTES)
-            patch_pc_chain(ops, regcmd_buf.dma_addr + (i + 1) * REGCMD_BYTES)
+        all_regcmd = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                                    count=REGCMD_COUNT * n_batch)
+        apply_pc_chaining(regcmd_buf, all_regcmd, n_batch)
 
         fill_tasks(task_buf, [regcmd_buf.dma_addr + i * REGCMD_BYTES
                               for i in range(n_batch)])
@@ -482,10 +462,9 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
                                    pool=pool)
 
     # M-tiling with full tiles + DMA patching
-    M_tile = _compute_m_tile(K_aligned)
-    if M_tile > Mp:
-        M_tile = Mp
-    n_tiles = (M + M_tile - 1) // M_tile
+    strategy = MTilingStrategy(M, K_aligned, Mp)
+    M_tile = strategy.tile_size
+    n_tiles = strategy.n_tiles
 
     # Full output buffer — tiles write directly here via stride override
     out_buf = _alloc(Mp * N_aligned * 2)
@@ -530,10 +509,9 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
         ops_tile[61] = npuop(OP_REG_DPU, tile_out_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD)
 
     # PC chain between tiles
-    for t_idx in range(n_tiles - 1):
-        ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
-                            count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
-        patch_pc_chain(ops, regcmd_buf.dma_addr + (t_idx + 1) * REGCMD_BYTES)
+    all_regcmd = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
+                                count=REGCMD_COUNT * n_tiles)
+    strategy.apply_chaining(regcmd_buf, all_regcmd)
 
     if batch is not None:
         batch.needs_sync(inp_buf)

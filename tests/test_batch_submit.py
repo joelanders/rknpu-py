@@ -26,8 +26,9 @@ from rknpu.regcmd import (
 from rknpu.compute import (
     align_up, prepare_weights_fp16, fill_tasks, TASK_SIZE,
 )
+from rknpu.tiling import _compute_m_tile
 from rknpu.graph import (
-    _compute_m_tile, _scatter_to_npu, _gather_from_npu,
+    _scatter_to_npu, _gather_from_npu,
     SubmitBatch, _BufferPool,
     REGCMD_BYTES, REGCMD_EW_BYTES,
 )

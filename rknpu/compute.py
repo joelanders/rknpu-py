@@ -29,8 +29,9 @@ from .regcmd import (
     gen_conv_fp16, gen_pool,
     gen_elementwise, gen_ew_op, gen_bs_mul,
     gen_lut_upload, gen_lut_execute,
-    patch_pc_chain, pad_m,
+    pad_m,
 )
+from .tiling import apply_pc_chaining
 from .layout import (
     feature_index, weight_index_fp16, weight_index_int8,
     weight_index_bf16, weight_index_int16,
@@ -959,10 +960,7 @@ class MatmulContext:
                 output_byte_offset += Mp * N_this_aligned * 4
 
             # Patch PC chain links between consecutive N-tile regcmd blobs.
-            for i in range(n_tiles - 1):
-                ops_i = all_ops[i * REGCMD_COUNT : (i + 1) * REGCMD_COUNT]
-                next_addr = self.regcmd_buf.dma_addr + (i + 1) * REGCMD_BYTES
-                patch_pc_chain(ops_i, next_addr)
+            apply_pc_chaining(self.regcmd_buf, all_ops, n_tiles)
 
             N_aligned_total = output_byte_offset // (Mp * 4)
 
@@ -1586,11 +1584,7 @@ def linear_npu_f32(dev, A, weights_buf, bias, N, core_mask=0x7, relu=False):
                 fp16_byte_offset += tile_fp16_bytes
 
             # Patch PC chain links for matmul regcmd blobs.
-            for i in range(n_tiles - 1):
-                mm_ops_i = all_mm_ops[i * REGCMD_COUNT:(i + 1) * REGCMD_COUNT]
-                next_mm_addr = (regcmd_matmul_buf.dma_addr
-                                + (i + 1) * REGCMD_MATMUL_BYTES)
-                patch_pc_chain(mm_ops_i, next_mm_addr)
+            apply_pc_chaining(regcmd_matmul_buf, all_mm_ops, n_tiles)
 
             total_fp16_elems = fp16_byte_offset // 2
 

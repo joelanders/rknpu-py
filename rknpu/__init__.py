@@ -47,6 +47,7 @@ from .compute import (
     prepare_conv2d_weights_fp16,
     pool_f32,
 )
+from .tiling import MTilingStrategy, NTilingStrategy, apply_pc_chaining, _compute_m_tile
 from .jit import CapturedJit, CPURunner, NPURunner, ExecItem
 
 __all__ = [
@@ -65,4 +66,5 @@ __all__ = [
     "conv2d_f32", "prepare_conv2d_weights_fp16",
     "pool_f32",
     "CapturedJit", "CPURunner", "NPURunner", "ExecItem",
+    "MTilingStrategy", "NTilingStrategy", "apply_pc_chaining", "_compute_m_tile",
 ]
