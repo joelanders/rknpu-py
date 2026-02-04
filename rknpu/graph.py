@@ -25,7 +25,6 @@ import onnx
 from onnx import numpy_helper
 
 from .device import Device, Buffer, RknpuTask, MEM_DEFAULT, MEM_TASK
-from .layout import feature_index
 from .regcmd import (
     REGCMD_COUNT, REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     REGCMD_COUNT_LUT_UPLOAD, TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
@@ -150,13 +149,13 @@ def _scatter_to_npu(dev, data_f32, M, C, C_aligned, Mp, pool=None):
     """
     buf_size = Mp * C_aligned * 2
     buf = pool.get(buf_size) if pool else dev.alloc(buf_size)
+    n_surf = C_aligned // C2
+    # Pad to [Mp, C_aligned], reshape to surfaces, transpose to tiled layout
+    padded = np.zeros((Mp, C_aligned), dtype=np.float16)
+    padded[:M, :C] = data_f32[:M, :C].astype(np.float16)
+    tiled = padded.reshape(Mp, n_surf, C2).transpose(1, 0, 2)
     fp16 = buf.as_np(np.float16, count=Mp * C_aligned)
-    fp16[:] = 0
-    src = data_f32[:M, :C].astype(np.float16)
-    m_vals = np.arange(M).reshape(M, 1)
-    c_vals = np.arange(C).reshape(1, C)
-    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
-    fp16[idx.ravel()] = src.ravel()
+    fp16[:] = tiled.ravel()
     dev.sync_to_device(buf)
     return buf
 
@@ -165,23 +164,23 @@ def _gather_from_npu(dev, buf, M, C, C_aligned, Mp):
     """Gather NPU tiled [C_aligned/8, Mp, 1, 8] FP16 to row-major [M, C] FP32."""
     dev.sync_from_device(buf)
     fp16 = buf.as_np(np.float16, count=Mp * C_aligned)
-    m_vals = np.arange(M).reshape(M, 1)
-    c_vals = np.arange(C).reshape(1, C)
-    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
-    return fp16[idx.ravel()].reshape(M, C).astype(np.float32)
+    n_surf = C_aligned // C2
+    # Tiled layout [n_surf, Mp, C2] → transpose to [Mp, n_surf, C2] → flat
+    flat = fp16.reshape(n_surf, Mp, C2).transpose(1, 0, 2).reshape(Mp, C_aligned)
+    return flat[:M, :C].astype(np.float32)
 
 
 def _scatter_bias(dev, bias_f32, N, N_aligned, Mp, pool=None):
     """Scatter bias [N] into tiled broadcast format [N_aligned/8, Mp, 1, 8] FP16."""
     buf_size = Mp * N_aligned * 2
     buf = pool.get(buf_size) if pool else dev.alloc(buf_size)
+    n_surf = N_aligned // C2
+    # Broadcast bias across all Mp rows, then tile
+    padded = np.zeros((Mp, N_aligned), dtype=np.float16)
+    padded[:, :N] = bias_f32[:N].astype(np.float16)
+    tiled = padded.reshape(Mp, n_surf, C2).transpose(1, 0, 2)
     fp16 = buf.as_np(np.float16, count=Mp * N_aligned)
-    fp16[:] = 0
-    b16 = bias_f32[:N].astype(np.float16)
-    n_vals = np.arange(N, dtype=np.intp)
-    for h in range(Mp):
-        h_idx = feature_index(N_aligned, Mp, 1, C2, n_vals + 1, h + 1, 1)
-        fp16[h_idx.ravel()] = b16
+    fp16[:] = tiled.ravel()
     dev.sync_to_device(buf)
     return buf
 
@@ -189,25 +188,22 @@ def _scatter_bias(dev, bias_f32, N, N_aligned, Mp, pool=None):
 def _scatter_to_npu_offset(buf, byte_offset, data_f32, M, C, C_aligned, Mp):
     """Scatter row-major [M, C] FP32 into NPU FP16 tiled layout at buf+offset."""
     n_elems = Mp * C_aligned
+    n_surf = C_aligned // C2
     fp16 = np.frombuffer(buf._mmap, dtype=np.float16,
                          count=n_elems, offset=byte_offset)
-    fp16[:] = 0
-    src = data_f32[:M, :C].astype(np.float16)
-    m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
-    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
-    fp16[idx.ravel()] = src.ravel()
+    padded = np.zeros((Mp, C_aligned), dtype=np.float16)
+    padded[:M, :C] = data_f32[:M, :C].astype(np.float16)
+    fp16[:] = padded.reshape(Mp, n_surf, C2).transpose(1, 0, 2).ravel()
 
 
 def _gather_from_npu_offset(buf, byte_offset, M, C, C_aligned, Mp):
     """Gather NPU FP16 tiled layout at buf+offset to row-major [M, C] FP32."""
     n_elems = Mp * C_aligned
+    n_surf = C_aligned // C2
     fp16 = np.frombuffer(buf._mmap, dtype=np.float16,
                          count=n_elems, offset=byte_offset)
-    m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
-    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-    idx = feature_index(C_aligned, Mp, 1, C2, c_vals + 1, m_vals + 1, 1)
-    return fp16[idx.ravel()].reshape(M, C).astype(np.float32)
+    flat = fp16.reshape(n_surf, Mp, C2).transpose(1, 0, 2).reshape(Mp, C_aligned)
+    return flat[:M, :C].astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -327,15 +323,22 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
             if weight_bufs and weight_name in weight_bufs
             else prepare_weights_fp16(dev, W, K, N))
 
-    # Ensure input is available as CPU data for per-tile scatter (flattened 2D)
-    if inp_info.state == TensorState.NPU:
-        M2, K2 = _as_2d(inp_info.shape)
-        inp_info.cpu_data = _gather_from_npu(
-            dev, inp_info.npu_buf, M2, K2,
-            inp_info.npu_C, inp_info.npu_Mp,
-        ).reshape(inp_info.shape)
-        inp_info.state = TensorState.CPU
-    inp_cpu = inp_info.cpu_data.reshape(M, K)
+    # Check if we can directly extract tiles from NPU-resident buffer
+    # (avoids FP16→FP32→FP16 round-trip through gather/scatter)
+    npu_direct = (inp_info.state == TensorState.NPU
+                  and inp_info.npu_C == K_aligned
+                  and inp_info.npu_Mp == Mp)
+
+    if not npu_direct:
+        # Ensure input is available as CPU data for per-tile scatter
+        if inp_info.state == TensorState.NPU:
+            M2, K2 = _as_2d(inp_info.shape)
+            inp_info.cpu_data = _gather_from_npu(
+                dev, inp_info.npu_buf, M2, K2,
+                inp_info.npu_C, inp_info.npu_Mp,
+            ).reshape(inp_info.shape)
+            inp_info.state = TensorState.CPU
+        inp_cpu = inp_info.cpu_data.reshape(M, K)
 
     # M-tiling with PC chaining: single submit for all tiles.
     # PC chaining requires uniform M across all tiles (hardware constraint).
@@ -359,14 +362,35 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     regcmd_buf = _alloc(n_tiles * REGCMD_BYTES)
     task_buf = _alloc(n_tiles * TASK_SIZE, MEM_TASK)
 
-    # Scatter input tiles — real data only; padding stays zero
-    all_inp.zero(n_tiles * inp_tile_bytes)
-    for t_idx in range(n_tiles):
-        m_off = t_idx * M_tile
-        M_actual = min(M - m_off, M_tile)
-        _scatter_to_npu_offset(all_inp, t_idx * inp_tile_bytes,
-                               inp_cpu[m_off:m_off + M_actual],
-                               M_actual, K, K_aligned, Mp_tile)
+    if npu_direct:
+        # Direct byte-level tile extraction from NPU-resident buffer.
+        # Both buffers use tiled format [C/8, Mp, 1, 8] with C2=8 FP16 values
+        # per surface row. We reshape as uint16 and slice rows directly.
+        dev.sync_from_device(inp_info.npu_buf)
+        n_surfaces = K_aligned // C2
+        full_u16 = np.frombuffer(
+            inp_info.npu_buf._mmap, dtype=np.uint16,
+            count=n_surfaces * Mp * C2,
+        ).reshape(n_surfaces, Mp, C2)
+        for t_idx in range(n_tiles):
+            m_off = t_idx * M_tile
+            M_actual = min(M - m_off, M_tile)
+            tile_u16 = np.frombuffer(
+                all_inp._mmap, dtype=np.uint16,
+                count=n_surfaces * Mp_tile * C2,
+                offset=t_idx * inp_tile_bytes,
+            ).reshape(n_surfaces, Mp_tile, C2)
+            tile_u16[:] = 0
+            tile_u16[:, :M_actual, :] = full_u16[:, m_off:m_off + M_actual, :]
+    else:
+        # Scatter input tiles — real data only; padding stays zero
+        all_inp.zero(n_tiles * inp_tile_bytes)
+        for t_idx in range(n_tiles):
+            m_off = t_idx * M_tile
+            M_actual = min(M - m_off, M_tile)
+            _scatter_to_npu_offset(all_inp, t_idx * inp_tile_bytes,
+                                   inp_cpu[m_off:m_off + M_actual],
+                                   M_actual, K, K_aligned, Mp_tile)
 
     # Generate regcmds — all tiles use M_tile (uniform height)
     for t_idx in range(n_tiles):
@@ -398,21 +422,23 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     dev.sync_to_device(task_buf)
     dev.submit(task_buf, 0x1, num_tasks=n_tiles)
 
-    # Gather real rows from each tile into the full output buffer
+    # Gather real rows from each tile into the full output buffer.
+    # Both tile and full buffers use tiled format [n_surf, rows, C2], so
+    # we copy row slices directly without format conversion.
     dev.sync_from_device(all_out)
+    n_surf_out = N_aligned // C2
     out_fp16_full = out_buf.as_np(np.float16, count=Mp * N_aligned)
-    out_fp16_full[:] = 0
+    out_tiled = out_fp16_full.reshape(n_surf_out, Mp, C2)
+    out_tiled[:] = 0
     for t_idx in range(n_tiles):
         m_off = t_idx * M_tile
         M_actual = min(M - m_off, M_tile)
-        tile_out_data = _gather_from_npu_offset(
-            all_out, t_idx * out_tile_bytes,
-            M_actual, N, N_aligned, Mp_tile)
-        m_vals = np.arange(M_actual).reshape(M_actual, 1)
-        n_vals = np.arange(N).reshape(1, N)
-        full_idx = feature_index(N_aligned, Mp, 1, C2,
-                                 n_vals + 1, (m_vals + m_off) + 1, 1)
-        out_fp16_full[full_idx.ravel()] = tile_out_data.astype(np.float16).ravel()
+        tile_fp16 = np.frombuffer(
+            all_out._mmap, dtype=np.float16,
+            count=n_surf_out * Mp_tile * C2,
+            offset=t_idx * out_tile_bytes,
+        ).reshape(n_surf_out, Mp_tile, C2)
+        out_tiled[:, m_off:m_off + M_actual, :] = tile_fp16[:, :M_actual, :]
 
     _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
     _free(all_inp)
@@ -613,18 +639,90 @@ def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
     return True  # success
 
 
+def _exec_ew_mul_npu(dev, tensors, node, init_map, pool=None):
+    """Execute element-wise Mul on NPU via DPU EW multiply.
+
+    Both inputs must be same-shape runtime tensors (≤3D).
+    Uses gen_ew_op('mul', ...) which maps to EW_CFG=0x108003C4.
+    """
+    a_name, b_name = node.input[0], node.input[1]
+    out_name = node.output[0]
+
+    a_info = tensors[a_name]
+    nd_shape = a_info.shape
+    M, N = _as_2d(nd_shape)
+    Mp = pad_m(M)
+    N_aligned = align_up(N, 16)
+
+    # Ensure A is in NPU format
+    if a_info.state == TensorState.CPU:
+        a_cpu_2d = a_info.cpu_data.reshape(M, N)
+        a_info.npu_buf = _scatter_to_npu(dev, a_cpu_2d, M, N, N_aligned, Mp,
+                                          pool=pool)
+        a_info.npu_C = N_aligned
+        a_info.npu_Mp = Mp
+        a_info.state = TensorState.NPU
+
+    # Ensure B is in NPU format
+    b_info = tensors[b_name]
+    if b_info.state == TensorState.CPU:
+        b_cpu_2d = b_info.cpu_data.reshape(M, N)
+        b_info.npu_buf = _scatter_to_npu(dev, b_cpu_2d, M, N, N_aligned, Mp,
+                                          pool=pool)
+        b_info.npu_C = N_aligned
+        b_info.npu_Mp = Mp
+        b_info.state = TensorState.NPU
+
+    out_buf = pool.get(Mp * N_aligned * 2)
+    out_buf.zero(Mp * N_aligned * 2)
+    dev.sync_to_device(out_buf)
+
+    surf_stride = Mp * 1 * C2 * 2
+
+    regcmd_buf = pool.get(REGCMD_EW_BYTES)
+    task_buf = pool.get(TASK_SIZE, MEM_TASK)
+
+    ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+    gen_ew_op(
+        ops, 'mul',
+        cube_w=0, cube_h=Mp - 1, cube_c=N_aligned - 1,
+        src_a_dma=a_info.npu_buf.dma_addr,
+        src_b_dma=b_info.npu_buf.dma_addr,
+        dst_dma=out_buf.dma_addr,
+        surf_stride=surf_stride,
+    )
+    dev.sync_to_device(regcmd_buf)
+
+    fill_ew_task(task_buf, regcmd_buf.dma_addr)
+    dev.sync_to_device(task_buf)
+
+    dev.submit(task_buf, 0x1)
+
+    pool.put(regcmd_buf)
+    pool.put(task_buf, MEM_TASK)
+
+    tensors[out_name] = TensorInfo(
+        name=out_name, shape=nd_shape,
+        state=TensorState.NPU, npu_buf=out_buf,
+        npu_C=N_aligned, npu_Mp=Mp,
+    )
+
+
 # ---------------------------------------------------------------------------
 # CPU op execution
 # ---------------------------------------------------------------------------
 
 def _ensure_cpu(dev, info):
-    """Ensure tensor is available as a CPU numpy array (full N-D shape)."""
-    if info.state == TensorState.NPU and info.cpu_data is None:
+    """Ensure tensor is available as a CPU numpy array (full N-D shape).
+
+    Caches CPU data without destroying NPU state, so the tensor's npu_buf
+    remains valid for downstream NPU ops (e.g., residual connections).
+    """
+    if info.cpu_data is None and info.state == TensorState.NPU:
         M, N = _as_2d(info.shape)
         data_2d = _gather_from_npu(dev, info.npu_buf, M, N,
                                    info.npu_C, info.npu_Mp)
         info.cpu_data = data_2d.reshape(info.shape)
-        info.state = TensorState.CPU
     return info.cpu_data
 
 
@@ -884,11 +982,10 @@ def _topo_sort(graph, init_map):
 # ---------------------------------------------------------------------------
 
 def _classify_mul(node, init_map, tensors):
-    """Determine if a Mul is scalar (NPU) or needs CPU."""
+    """Determine if a Mul is scalar (NPU), element-wise (NPU), or CPU."""
     a_name, b_name = node.input[0], node.input[1]
     # Check for scalar initializer
     if b_name in init_map and init_map[b_name].size == 1:
-        # Route 4D+ to CPU to avoid DPU dimension overflow and scatter overhead
         tensor_name = a_name
         if tensor_name in tensors and len(tensors[tensor_name].shape) > 3:
             return 'cpu'
@@ -898,6 +995,14 @@ def _classify_mul(node, init_map, tensors):
         if tensor_name in tensors and len(tensors[tensor_name].shape) > 3:
             return 'cpu'
         return 'scalar'
+    # Check for same-shape runtime tensor * tensor (EW multiply on NPU)
+    a_info = tensors.get(a_name)
+    b_info = tensors.get(b_name)
+    if a_info is not None and b_info is not None:
+        a_shape = a_info.shape
+        b_shape = b_info.shape
+        if a_shape == b_shape and len(a_shape) <= 3:
+            return 'ew_mul'
     return 'cpu'
 
 
@@ -1062,6 +1167,9 @@ class CompiledGraph:
                                           pool=pool)
                 if result is None:
                     self._exec_mul_cpu(dev, tensors, node)
+            elif kind == 'ew_mul':
+                _exec_ew_mul_npu(dev, tensors, node, self.init_map,
+                                  pool=pool)
             else:
                 self._exec_mul_cpu(dev, tensors, node)
 

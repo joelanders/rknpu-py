@@ -1146,15 +1146,19 @@ def gen_pool(ops, H, W, C, kH, kW, stride_h, stride_w,
 # gen_ew_op: parameterized DPU-only element-wise operation (73 register cmds)
 # ---------------------------------------------------------------------------
 
-# Per-operation register values from codebook RE scans.
-# Note: The RK3588 DPU EW unit only supports addition via the two-operand
-# DPU_RDMA path.  The codebook uses a different mechanism for multiply
-# (via BS_MUL or per-channel RDMA scaling) that does not use the EW path.
+# Per-operation register values from codebook RE scans and RKNN-Lite probes.
 _EW_OP_TABLE = {
     'add': {
         'feature_mode_cfg': 0x000001E5,
         'data_format':      0x48000002,
         'ew_cfg':           0x108202C0,
+        'out_cvt_scale':    0x00010001,
+        'rdma_5034':        0x40000008,
+    },
+    'mul': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format':      0x48000002,
+        'ew_cfg':           0x108003C4,     # from RKNN-Lite Mul probe trace
         'out_cvt_scale':    0x00010001,
         'rdma_5034':        0x40000008,
     },
