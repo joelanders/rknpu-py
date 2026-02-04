@@ -2,10 +2,27 @@
 """Shared fixtures and helpers for rknpu tests."""
 import gc
 import numpy as np
+import pytest
 from rknpu import Device
+from rknpu.graph import _BufferPool
 
 
 _device = None
+
+
+@pytest.fixture
+def dev():
+    """Device fixture - opens and closes NPU device for each test."""
+    d = Device()
+    yield d
+    d.reset()
+    d.close()
+
+
+@pytest.fixture
+def pool(dev):
+    """Buffer pool fixture - creates a pool from the device."""
+    return _BufferPool(dev)
 
 
 def get_device():
