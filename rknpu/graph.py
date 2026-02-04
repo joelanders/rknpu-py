@@ -43,6 +43,7 @@ from .compute import (
     fill_ew_task, fill_lut_upload_task,
 )
 from .tiling import MTilingStrategy, apply_pc_chaining
+from .liveness import LivenessAnalysis
 from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1143,9 @@ class CompiledGraph:
                             if inp.name not in init_names]
         self.output_names = [out.name for out in self.graph.output]
 
+        # Compute liveness analysis for buffer management
+        self._liveness = LivenessAnalysis(self.nodes, init_names)
+
         # Pre-allocated buffers (freed on .free())
         self._alloc_bufs = []
         self._pool = _BufferPool(dev)
@@ -1225,6 +1229,9 @@ class CompiledGraph:
             self._exec_node(dev, tensors, node, batch)
         batch.flush()  # flush any remaining NPU ops
 
+        # Free remaining buffers after final flush
+        self._free_all_intermediate(tensors, inputs)
+
         # Gather outputs
         results = {}
         for name in self.output_names:
@@ -1270,6 +1277,9 @@ class CompiledGraph:
                    'Transpose', 'Split', 'Concat'}
         if op in cpu_ops:
             batch.flush()
+            # After flush, free buffers whose last consumer was a previous node
+            # (CPU ops have completed, so their input buffers are safe to free)
+            self._free_consumed_up_to(node, tensors, pool)
 
         if op == 'MatMul':
             if node.input[1] not in self.init_map:
@@ -1327,6 +1337,38 @@ class CompiledGraph:
 
         else:
             raise NotImplementedError(f"Unsupported ONNX op: {op}")
+
+    def _free_consumed_up_to(self, node, tensors, pool):
+        """Free buffers whose last consumer is before or at this node.
+
+        Called after batch.flush() to free buffers that are no longer needed.
+        """
+        for tensor_name, info in list(tensors.items()):
+            if info.npu_buf is not None:
+                # Check if this tensor's last consumer is before current node
+                last_consumers = self._liveness.get_last_consumer_nodes(tensor_name)
+                if last_consumers:
+                    last_consumer = last_consumers[-1]
+                    # Find position of last consumer
+                    try:
+                        last_idx = self.nodes.index(last_consumer)
+                        curr_idx = self.nodes.index(node)
+                        if last_idx < curr_idx:
+                            pool.put(info.npu_buf)
+                            info.npu_buf = None
+                    except ValueError:
+                        pass  # Node not in list (shouldn't happen)
+
+    def _free_all_intermediate(self, tensors, inputs):
+        """Free all intermediate NPU buffers after execution completes."""
+        for info in tensors.values():
+            # Don't free output buffers or input buffers
+            if info.npu_buf is not None and info.name not in inputs and info.name not in self.output_names:
+                try:
+                    self._pool.put(info.npu_buf)
+                except Exception:
+                    pass
+                info.npu_buf = None
 
     def _exec_mul_cpu(self, dev, tensors, node):
         """Fallback: Mul on CPU.
