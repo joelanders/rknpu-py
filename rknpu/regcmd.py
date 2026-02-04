@@ -419,6 +419,22 @@ class DpuDesc:
     out_cvt_shift: int = 0
     out_cvt_type: int = 0
     surf_add: int = 0
+    # BN stage fields (used for LUT pre-scaling in sigmoid/tanh fusion)
+    bn_mul_cfg: int = 0
+    bn_alu_cfg: int = 0
+    # LUT configuration (used when ew_lut_bypass=0)
+    lut_cfg: int = 0
+    lut_info: int = 0
+    lut_le_start: int = 0
+    lut_le_end: int = 0
+    lut_lo_start: int = 0
+    lut_lo_end: int = 0
+    lut_le_slope_scale: int = 0
+    lut_le_slope_shift: int = 0
+    lut_lo_slope_scale: int = 0
+    lut_lo_slope_shift: int = 0
+    # S_POINTER override (0x30 when DPU_RDMA is active for BS per-channel)
+    s_pointer: int = 0x0E
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +488,7 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[3] = npuop(OP_REG_CNA, v, CNA_CONV_CON1)
 
     # ---- DPU pointer (ops[4]) ----
-    ops[4] = npuop(OP_REG_DPU, 0xE, DPU_S_POINTER)
+    ops[4] = npuop(OP_REG_DPU, dpu.s_pointer, DPU_S_POINTER)
 
     # ---- CNA configuration (ops[5..52]) ----
     v = ((cna.proc_precision & 0x7) << 7) | ((cna.in_precision & 0x7) << 4) | (cna.conv_mode & 0xF)
@@ -592,11 +608,16 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     v = ((dpu.height_wdma & 0x1FFF) << 16) | (dpu.width_wdma & 0x1FFF)
     ops[74] = npuop(OP_REG_DPU, v, DPU_WDMA_SIZE_1)
 
-    # BN (Batch Norm) — all bypassed
-    v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
+    # BN (Batch Norm) — bypassed unless LUT activation is fused
+    if dpu.bn_bypass:
+        v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
+    else:
+        # Active BN: use full 32-bit config (includes bit 17 for per-channel flag)
+        v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
+        v |= 0x00020000  # bit 17: per-channel data format flag
     ops[75] = npuop(OP_REG_DPU, v, DPU_BN_CFG)
-    ops[76] = npuop(OP_REG_DPU, 0, DPU_BN_ALU_CFG)
-    ops[77] = npuop(OP_REG_DPU, 0, DPU_BN_MUL_CFG)
+    ops[76] = npuop(OP_REG_DPU, dpu.bn_alu_cfg, DPU_BN_ALU_CFG)
+    ops[77] = npuop(OP_REG_DPU, dpu.bn_mul_cfg, DPU_BN_MUL_CFG)
     ops[78] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP)
 
     # EW (Element-Wise) — all bypassed
@@ -614,7 +635,7 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[83] = npuop(OP_REG_DPU, dpu.out_cvt_offset & 0xFFFFFFFF, DPU_OUT_CVT_OFFSET)
     v = ((dpu.fp32tofp16_en & 0x1) << 16) | (dpu.out_cvt_scale & 0xFFFF)
     ops[84] = npuop(OP_REG_DPU, v, DPU_OUT_CVT_SCALE)
-    ops[85] = npuop(OP_REG_DPU, ((dpu.out_cvt_type & 0x1) << 6) | (dpu.out_cvt_shift & 0x3F), DPU_OUT_CVT_SHIFT)
+    ops[85] = npuop(OP_REG_DPU, dpu.out_cvt_shift & 0xFFFF, DPU_OUT_CVT_SHIFT)
 
     # EW operand values (all zero)
     for i, reg in enumerate(range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4)):
@@ -623,15 +644,19 @@ def gen_cna_dpu_regcmds(ops, cna, core, dpu):
     ops[94] = npuop(OP_REG_DPU, (dpu.surf_add & 0xFFFFFFF) << 4, DPU_SURFACE_ADD)
     ops[95] = npuop(OP_REG_DPU, 0, DPU_40C4)
 
-    # LUT (unused)
-    lut_regs = [
-        DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
-        DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
-        DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
-        DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
-    ]
-    for i, reg in enumerate(lut_regs):
-        ops[96 + i] = npuop(OP_REG_DPU, 0, reg)
+    # LUT configuration
+    ops[96] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_CFG)
+    ops[97] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_DATA)
+    ops[98] = npuop(OP_REG_DPU, dpu.lut_cfg, DPU_LUT_CFG)
+    ops[99] = npuop(OP_REG_DPU, dpu.lut_info, DPU_LUT_INFO)
+    ops[100] = npuop(OP_REG_DPU, dpu.lut_le_start, DPU_LUT_LE_START)
+    ops[101] = npuop(OP_REG_DPU, dpu.lut_le_end, DPU_LUT_LE_END)
+    ops[102] = npuop(OP_REG_DPU, dpu.lut_lo_start, DPU_LUT_LO_START)
+    ops[103] = npuop(OP_REG_DPU, dpu.lut_lo_end, DPU_LUT_LO_END)
+    ops[104] = npuop(OP_REG_DPU, dpu.lut_le_slope_scale, DPU_LUT_LE_SLOPE_SCALE)
+    ops[105] = npuop(OP_REG_DPU, dpu.lut_le_slope_shift, DPU_LUT_LE_SLOPE_SHIFT)
+    ops[106] = npuop(OP_REG_DPU, dpu.lut_lo_slope_scale, DPU_LUT_LO_SLOPE_SCALE)
+    ops[107] = npuop(OP_REG_DPU, dpu.lut_lo_slope_shift, DPU_LUT_LO_SLOPE_SHIFT)
 
     # ---- PC control tail (ops[108..111]) ----
     ops[108] = npuop(OP_NONE, 0, 0)
@@ -800,7 +825,7 @@ def fill_matmul_descriptors(M, K, N, input_dma, weights_dma, output_dma,
 # ---------------------------------------------------------------------------
 
 def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
-                    fp16_output=False, relu=False):
+                    fp16_output=False, relu=False, sigmoid=False):
     """Generate 112 register commands for FP16 matmul.
 
     Parameters
@@ -814,10 +839,39 @@ def gen_matmul_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
         If True, output is FP16 instead of FP32.
     relu : bool
         Fuse ReLU activation.
+    sigmoid : bool
+        Fuse sigmoid activation via DPU LUT.  Requires prior LUT upload
+        via :func:`gen_lut_upload` with sigmoid tables.  Implies fp16_output.
     """
     cna, core, dpu = fill_matmul_descriptors(
         M, K, N, input_dma, weights_dma, output_dma, relu, PREC_FP16_CFG,
     )
+    if sigmoid:
+        fp16_output = True
+        # Sigmoid LUT configuration — values from RKNN trace (probe_sigmoid)
+        # BN pre-scales input for LUT domain mapping
+        dpu.bn_bypass = 0
+        dpu.bn_alu_bypass = 0
+        dpu.bn_mul_bypass = 0
+        dpu.bn_relu_bypass = 1
+        dpu.bn_alu_cfg = 0x80000000
+        dpu.bn_mul_cfg = 0x69120000
+        # EW LUT active
+        dpu.ew_bypass = 0
+        dpu.ew_op_bypass = 1
+        dpu.ew_lut_bypass = 0
+        dpu.ew_op_cvt_bypass = 1
+        dpu.ew_relu_bypass = 1
+        # Output converter for sigmoid
+        dpu.out_cvt_offset = 0x00000001
+        dpu.out_cvt_shift = 0x0000F000
+        # LUT params
+        dpu.lut_cfg = 0x00000068
+        dpu.lut_info = 0x00050500
+        dpu.lut_le_start = 0xFFFFC000
+        dpu.lut_lo_end = 0x00004000
+        # S_POINTER must be 0x30 for sigmoid (from probe trace D_matmul_sigmoid)
+        dpu.s_pointer = 0x30
     if fp16_output:
         dpu.out_precision = PREC_FLOAT16
         dpu.fp32tofp16_en = 1
@@ -1501,17 +1555,21 @@ def gen_lut_upload(ops, le_table, lo_table, dummy_dma=0):
 
 
 def gen_lut_execute(ops, cube_w, cube_h, cube_c,
-                    src_dma, dst_dma, surf_stride):
-    """Generate 73 register commands for DPU+DPU_RDMA LUT activation (tanh).
+                    src_dma, dst_dma, surf_stride,
+                    bn_mul_cfg=0x6D4C0000,
+                    out_cvt_offset=0x00000001,
+                    out_cvt_scale=0x00010001,
+                    out_cvt_shift=0x0000F000,
+                    lut_lo_slope_scale=0,
+                    lut_lo_slope_shift=0):
+    """Generate 73 register commands for DPU+DPU_RDMA LUT activation.
 
     Applies the previously uploaded LUT to the input data.  The BN stage
-    pre-scales inputs to map the tanh domain to the LUT index range, the
-    EW stage performs the LUT lookup, and the output conversion produces
+    pre-scales inputs to map the activation domain to the LUT index range,
+    the EW stage performs the LUT lookup, and the output conversion produces
     the final FP16 result.
 
     Must be submitted after a :func:`gen_lut_upload` task.
-
-    Derived from codebook scan of ``Tanh_1x1024x3072`` (Task 2).
 
     Parameters
     ----------
@@ -1522,6 +1580,13 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
         DMA addresses for input and output.
     surf_stride : int
         Bytes between channel surfaces.
+    bn_mul_cfg : int
+        BN pre-scaling config. Default 0x6D4C0000 for tanh.
+        Use 0x69120000 for sigmoid (matches gen_matmul_fp16 sigmoid path).
+    out_cvt_offset, out_cvt_scale, out_cvt_shift : int
+        Output conversion parameters. Defaults work for both tanh and sigmoid.
+    lut_lo_slope_scale, lut_lo_slope_shift : int
+        LO slope parameters. Default 0 works for both tanh and sigmoid.
     """
     i = 0
 
@@ -1561,8 +1626,8 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     #                 bn_relu_bypass=1, plus bit 17
     ops[i] = npuop(OP_REG_DPU, 0x00020040, DPU_BN_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU, 0x80000000, DPU_BN_ALU_CFG); i += 1
-    # bn_mul_cfg upper 16 bits = 0x6D4C (FP16 scale, maps [-3,3] to LUT range)
-    ops[i] = npuop(OP_REG_DPU, 0x6D4C0000, DPU_BN_MUL_CFG); i += 1
+    # bn_mul_cfg upper 16 bits = FP16 scale mapping input domain to LUT range
+    ops[i] = npuop(OP_REG_DPU, bn_mul_cfg, DPU_BN_MUL_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP); i += 1
 
     # EW -- LUT mode active
@@ -1573,10 +1638,10 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
 
-    # Output conversion -- tanh-specific
-    ops[i] = npuop(OP_REG_DPU, 0x00000001, DPU_OUT_CVT_OFFSET); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0x00010001, DPU_OUT_CVT_SCALE); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0x0000F000, DPU_OUT_CVT_SHIFT); i += 1
+    # Output conversion -- activation-specific
+    ops[i] = npuop(OP_REG_DPU, out_cvt_offset, DPU_OUT_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, out_cvt_scale, DPU_OUT_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, out_cvt_shift, DPU_OUT_CVT_SHIFT); i += 1
 
     # EW operand values (all zero)
     for reg in range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4):
@@ -1586,7 +1651,7 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_SURFACE_ADD); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_40C4); i += 1
 
-    # LUT configuration -- tanh-specific
+    # LUT configuration
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_DATA); i += 1
     ops[i] = npuop(OP_REG_DPU, 0x00000068, DPU_LUT_CFG); i += 1
@@ -1597,8 +1662,8 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     ops[i] = npuop(OP_REG_DPU, 0x00004000, DPU_LUT_LO_END); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_SLOPE_SCALE); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_SLOPE_SHIFT); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LO_SLOPE_SCALE); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LO_SLOPE_SHIFT); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_lo_slope_scale, DPU_LUT_LO_SLOPE_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_lo_slope_shift, DPU_LUT_LO_SLOPE_SHIFT); i += 1
 
     # ---- DPU_RDMA (single operand) ----
     ops[i] = npuop(OP_REG_DPU_RDMA, cube_w & 0x1FFF, DPU_RDMA_500C); i += 1

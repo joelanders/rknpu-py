@@ -24,19 +24,22 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
-from .device import Device, Buffer, RknpuTask, MEM_TASK
+from .device import Device, Buffer, RknpuTask, MEM_DEFAULT, MEM_TASK
 from .layout import feature_index
 from .regcmd import (
     REGCMD_COUNT, REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     REGCMD_COUNT_LUT_UPLOAD, TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     gen_matmul_fp16, gen_ew_op, gen_bs_mul,
+    gen_lut_upload, gen_lut_execute,
     patch_pc_chain,
     pad_m,
 )
 from .compute import (
     align_up, prepare_weights_fp16, TASK_SIZE, fill_tasks,
+    fill_ew_task, fill_lut_upload_task,
 )
+from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
 
 # ---------------------------------------------------------------------------
 # Tensor state tracking
@@ -73,6 +76,43 @@ REGCMD_EW_STRIDE_U64 = REGCMD_EW_BYTES // 8
 REGCMD_LUT_UPLOAD_BYTES = REGCMD_COUNT_LUT_UPLOAD * 8
 
 
+class _BufferPool:
+    """Reusable DMA buffer pool to eliminate per-run alloc/free overhead."""
+
+    __slots__ = ('_dev', '_pools', '_all')
+
+    def __init__(self, dev):
+        self._dev = dev
+        self._pools = {}   # (size_key, flags) -> [buf, ...]
+        self._all = []     # all buffers ever allocated (for final free)
+
+    def get(self, size, flags=MEM_DEFAULT):
+        key = (align_up(size, 4096), flags)
+        pool = self._pools.get(key)
+        if pool:
+            return pool.pop()
+        buf = self._dev.alloc(key[0], flags)
+        self._all.append(buf)
+        return buf
+
+    def put(self, buf, flags=MEM_DEFAULT):
+        key = (align_up(buf.size, 4096), flags)
+        pool = self._pools.get(key)
+        if pool is None:
+            pool = []
+            self._pools[key] = pool
+        pool.append(buf)
+
+    def free_all(self):
+        for buf in self._all:
+            try:
+                self._dev.free(buf)
+            except Exception:
+                pass
+        self._all.clear()
+        self._pools.clear()
+
+
 def _as_2d(shape):
     """Flatten N-D shape to (M, N) for NPU ops.
 
@@ -103,13 +143,13 @@ def _compute_m_tile(K_aligned):
     return m_tile
 
 
-def _scatter_to_npu(dev, data_f32, M, C, C_aligned, Mp):
+def _scatter_to_npu(dev, data_f32, M, C, C_aligned, Mp, pool=None):
     """Scatter row-major [M, C] FP32 to NPU tiled [C_aligned/8, Mp, 1, 8] FP16.
 
     Returns a DMA Buffer.
     """
     buf_size = Mp * C_aligned * 2
-    buf = dev.alloc(buf_size)
+    buf = pool.get(buf_size) if pool else dev.alloc(buf_size)
     fp16 = buf.as_np(np.float16, count=Mp * C_aligned)
     fp16[:] = 0
     src = data_f32[:M, :C].astype(np.float16)
@@ -131,10 +171,10 @@ def _gather_from_npu(dev, buf, M, C, C_aligned, Mp):
     return fp16[idx.ravel()].reshape(M, C).astype(np.float32)
 
 
-def _scatter_bias(dev, bias_f32, N, N_aligned, Mp):
+def _scatter_bias(dev, bias_f32, N, N_aligned, Mp, pool=None):
     """Scatter bias [N] into tiled broadcast format [N_aligned/8, Mp, 1, 8] FP16."""
     buf_size = Mp * N_aligned * 2
-    buf = dev.alloc(buf_size)
+    buf = pool.get(buf_size) if pool else dev.alloc(buf_size)
     fp16 = buf.as_np(np.float16, count=Mp * N_aligned)
     fp16[:] = 0
     b16 = bias_f32[:N].astype(np.float16)
@@ -175,7 +215,7 @@ def _gather_from_npu_offset(buf, byte_offset, M, C, C_aligned, Mp):
 # ---------------------------------------------------------------------------
 
 def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
-                 dyn_weight_cache=None):
+                 dyn_weight_cache=None, pool=None):
     """Execute MatMul on NPU (initializer weights) or CPU (dynamic×dynamic).
 
     For initializer weights: flattens N-D input to 2D, runs NPU matmul with
@@ -221,12 +261,13 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
         N_aligned = align_up(inner_N, 16)
         Mp = pad_m(inner_M)
 
+        _alloc = pool.get if pool else dev.alloc
         inp_tile_bytes = Mp * K_aligned * 2
         out_tile_bytes = Mp * N_aligned * 2
-        all_inp = dev.alloc(n_batch * inp_tile_bytes)
-        all_out = dev.alloc(n_batch * out_tile_bytes)
-        regcmd_buf = dev.alloc(n_batch * REGCMD_BYTES)
-        task_buf = dev.alloc(n_batch * TASK_SIZE, MEM_TASK)
+        all_inp = _alloc(n_batch * inp_tile_bytes)
+        all_out = _alloc(n_batch * out_tile_bytes)
+        regcmd_buf = _alloc(n_batch * REGCMD_BYTES)
+        task_buf = _alloc(n_batch * TASK_SIZE, MEM_TASK)
 
         for i in range(n_batch):
             _scatter_to_npu_offset(all_inp, i * inp_tile_bytes,
@@ -261,10 +302,11 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
                 all_out, i * out_tile_bytes,
                 inner_M, inner_N, N_aligned, Mp)
 
-        dev.free(all_inp)
-        dev.free(all_out)
-        dev.free(regcmd_buf)
-        dev.free(task_buf)
+        _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
+        _free(all_inp)
+        _free(all_out)
+        _free(regcmd_buf)
+        _free(task_buf, MEM_TASK)
 
         tensors[out_name] = TensorInfo(
             name=out_name, shape=result.shape,
@@ -295,46 +337,43 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
         inp_info.state = TensorState.CPU
     inp_cpu = inp_info.cpu_data.reshape(M, K)
 
-    # M-tiling with PC chaining: single submit for all tiles
+    # M-tiling with PC chaining: single submit for all tiles.
+    # PC chaining requires uniform M across all tiles (hardware constraint).
     M_tile = _compute_m_tile(K_aligned)
     if M_tile > Mp:
         M_tile = Mp
+    n_tiles = (M + M_tile - 1) // M_tile
 
-    # Build tile descriptors
-    tiles = []
-    for m_off in range(0, M, M_tile):
-        M_this = min(M - m_off, M_tile)
-        Mp_this = pad_m(M_this)
-        tiles.append((m_off, M_this, Mp_this))
-    n_tiles = len(tiles)
-
+    _alloc = pool.get if pool else dev.alloc
     # Output buffer: tiled [N_aligned/8, Mp, 1, 8] FP16 for full M
     out_size = Mp * N_aligned * 2
-    out_buf = dev.alloc(out_size)
+    out_buf = _alloc(out_size)
 
-    # All tiles use same Mp_tile for uniform buffer layout
     Mp_tile = pad_m(M_tile)
     inp_tile_bytes = Mp_tile * K_aligned * 2
     out_tile_bytes = Mp_tile * N_aligned * 2
 
     # Allocate contiguous regions for all tiles
-    all_inp = dev.alloc(n_tiles * inp_tile_bytes)
-    all_out = dev.alloc(n_tiles * out_tile_bytes)
-    regcmd_buf = dev.alloc(n_tiles * REGCMD_BYTES)
-    task_buf = dev.alloc(n_tiles * TASK_SIZE, MEM_TASK)
+    all_inp = _alloc(n_tiles * inp_tile_bytes)
+    all_out = _alloc(n_tiles * out_tile_bytes)
+    regcmd_buf = _alloc(n_tiles * REGCMD_BYTES)
+    task_buf = _alloc(n_tiles * TASK_SIZE, MEM_TASK)
 
-    # Scatter all input tiles
-    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+    # Scatter input tiles — real data only; padding stays zero
+    all_inp.zero(n_tiles * inp_tile_bytes)
+    for t_idx in range(n_tiles):
+        m_off = t_idx * M_tile
+        M_actual = min(M - m_off, M_tile)
         _scatter_to_npu_offset(all_inp, t_idx * inp_tile_bytes,
-                               inp_cpu[m_off:m_off + M_this],
-                               M_this, K, K_aligned, Mp_tile)
+                               inp_cpu[m_off:m_off + M_actual],
+                               M_actual, K, K_aligned, Mp_tile)
 
-    # Generate all regcmds
-    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+    # Generate regcmds — all tiles use M_tile (uniform height)
+    for t_idx in range(n_tiles):
         ops = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64,
                             count=REGCMD_COUNT, offset=t_idx * REGCMD_BYTES)
         gen_matmul_fp16(
-            ops, M_this, K_aligned, N_aligned,
+            ops, M_tile, K_aligned, N_aligned,
             all_inp.dma_addr + t_idx * inp_tile_bytes,
             wbuf.dma_addr,
             all_out.dma_addr + t_idx * out_tile_bytes,
@@ -359,28 +398,34 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     dev.sync_to_device(task_buf)
     dev.submit(task_buf, 0x1, num_tasks=n_tiles)
 
-    # Gather all tile outputs into the full output buffer
+    # Gather real rows from each tile into the full output buffer
     dev.sync_from_device(all_out)
     out_fp16_full = out_buf.as_np(np.float16, count=Mp * N_aligned)
     out_fp16_full[:] = 0
-    for t_idx, (m_off, M_this, Mp_this) in enumerate(tiles):
+    for t_idx in range(n_tiles):
+        m_off = t_idx * M_tile
+        M_actual = min(M - m_off, M_tile)
         tile_out_data = _gather_from_npu_offset(
             all_out, t_idx * out_tile_bytes,
-            M_this, N, N_aligned, Mp_tile)
-        m_vals = np.arange(M_this).reshape(M_this, 1)
+            M_actual, N, N_aligned, Mp_tile)
+        m_vals = np.arange(M_actual).reshape(M_actual, 1)
         n_vals = np.arange(N).reshape(1, N)
         full_idx = feature_index(N_aligned, Mp, 1, C2,
                                  n_vals + 1, (m_vals + m_off) + 1, 1)
         out_fp16_full[full_idx.ravel()] = tile_out_data.astype(np.float16).ravel()
 
-    dev.free(all_inp)
-    dev.free(all_out)
-    dev.free(regcmd_buf)
-    dev.free(task_buf)
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
+    _free(all_inp)
+    _free(all_out)
+    _free(regcmd_buf)
+    _free(task_buf, MEM_TASK)
 
     dev.sync_to_device(out_buf)
     if not (weight_bufs and weight_name in weight_bufs):
-        dev.free(wbuf)
+        if pool:
+            pool.put(wbuf)
+        else:
+            dev.free(wbuf)
 
     # Output shape: batch dims from input, last dim = N
     out_shape = (*nd_shape[:-1], N)
@@ -391,7 +436,7 @@ def _exec_matmul(dev, tensors, node, init_map, weight_bufs=None,
     )
 
 
-def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
+def _exec_add(dev, tensors, node, init_map, bias_bufs=None, pool=None):
     """Execute Add on NPU: element-wise or broadcast bias."""
     a_name, b_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -405,7 +450,8 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
     # Ensure A is in NPU format (flatten to 2D for scatter)
     if a_info.state == TensorState.CPU:
         a_cpu_2d = a_info.cpu_data.reshape(M, N)
-        a_info.npu_buf = _scatter_to_npu(dev, a_cpu_2d, M, N, N_aligned, Mp)
+        a_info.npu_buf = _scatter_to_npu(dev, a_cpu_2d, M, N, N_aligned, Mp,
+                                          pool=pool)
         a_info.npu_C = N_aligned
         a_info.npu_Mp = Mp
         a_info.state = TensorState.NPU
@@ -433,10 +479,10 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
                          and _as_2d(b_data.shape) == (M, N))
 
         if is_bias:
-            bias_buf = _scatter_bias(dev, b_data, N, N_aligned, Mp)
+            bias_buf = _scatter_bias(dev, b_data, N, N_aligned, Mp, pool=pool)
         elif is_same_shape:
             bias_buf = _scatter_to_npu(dev, b_data.reshape(M, N), M, N,
-                                       N_aligned, Mp)
+                                       N_aligned, Mp, pool=pool)
         elif b_data is None:
             b_info_npu = tensors[b_name]
             if b_info_npu.state != TensorState.NPU:
@@ -447,15 +493,16 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
             raise ValueError(
                 f"Unsupported Add shapes: A={a_info.shape}, B={b_data.shape}")
 
-    out_buf = dev.alloc(Mp * N_aligned * 2)
+    _alloc = pool.get if pool else dev.alloc
+    out_buf = _alloc(Mp * N_aligned * 2)
     out_fp16 = out_buf.as_np(np.float16, count=Mp * N_aligned)
     out_fp16[:] = 0
     dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
-    regcmd_buf = dev.alloc(REGCMD_EW_BYTES)
-    task_buf = dev.alloc(TASK_SIZE, MEM_TASK)
+    regcmd_buf = _alloc(REGCMD_EW_BYTES)
+    task_buf = _alloc(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     gen_ew_op(
@@ -479,10 +526,11 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
 
     dev.submit(task_buf, 0x1)
 
-    dev.free(regcmd_buf)
-    dev.free(task_buf)
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
+    _free(regcmd_buf)
+    _free(task_buf, MEM_TASK)
     if not cached_bias and (is_bias or is_same_shape):
-        dev.free(bias_buf)
+        _free(bias_buf)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -491,7 +539,7 @@ def _exec_add(dev, tensors, node, init_map, bias_bufs=None):
     )
 
 
-def _exec_mul_scalar(dev, tensors, node, init_map):
+def _exec_mul_scalar(dev, tensors, node, init_map, pool=None):
     """Execute Mul by scalar on NPU via BS mul."""
     a_name, b_name = node.input[0], node.input[1]
     out_name = node.output[0]
@@ -513,20 +561,22 @@ def _exec_mul_scalar(dev, tensors, node, init_map):
     # Ensure input is in NPU format (flatten to 2D for scatter)
     if info.state == TensorState.CPU:
         cpu_2d = info.cpu_data.reshape(M, N)
-        info.npu_buf = _scatter_to_npu(dev, cpu_2d, M, N, N_aligned, Mp)
+        info.npu_buf = _scatter_to_npu(dev, cpu_2d, M, N, N_aligned, Mp,
+                                        pool=pool)
         info.npu_C = N_aligned
         info.npu_Mp = Mp
         info.state = TensorState.NPU
 
-    out_buf = dev.alloc(Mp * N_aligned * 2)
+    _alloc = pool.get if pool else dev.alloc
+    out_buf = _alloc(Mp * N_aligned * 2)
     out_fp16 = out_buf.as_np(np.float16, count=Mp * N_aligned)
     out_fp16[:] = 0
     dev.sync_to_device(out_buf)
 
     surf_stride = Mp * 1 * C2 * 2
 
-    regcmd_buf = dev.alloc(REGCMD_EW_BYTES)
-    task_buf = dev.alloc(TASK_SIZE, MEM_TASK)
+    regcmd_buf = _alloc(REGCMD_EW_BYTES)
+    task_buf = _alloc(TASK_SIZE, MEM_TASK)
 
     ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
     scalar_fp16 = int(np.float16(scalar_val).view(np.uint16))
@@ -551,8 +601,9 @@ def _exec_mul_scalar(dev, tensors, node, init_map):
 
     dev.submit(task_buf, 0x1)
 
-    dev.free(regcmd_buf)
-    dev.free(task_buf)
+    _free = (lambda b, f=MEM_DEFAULT: pool.put(b, f)) if pool else dev.free
+    _free(regcmd_buf)
+    _free(task_buf, MEM_TASK)
 
     tensors[out_name] = TensorInfo(
         name=out_name, shape=nd_shape,
@@ -609,14 +660,87 @@ def _exec_layer_norm_cpu(dev, tensors, node, init_map):
     )
 
 
-def _exec_sigmoid_cpu(dev, tensors, node, init_map):
-    """Execute Sigmoid on CPU."""
+def _exec_sigmoid_npu(dev, tensors, node, init_map, pool, lut_uploaded,
+                      sigmoid_wbufs=None):
+    """Execute Sigmoid on NPU via DPU+RDMA LUT activation.
+
+    Uses gen_lut_execute() with sigmoid parameters — a single DPU+RDMA
+    task with no CBUF constraint (no M-tiling needed).
+
+    Parameters
+    ----------
+    lut_uploaded : list
+        Single-element list [bool] tracking whether the sigmoid LUT
+        has been uploaded in this run.  Modified in-place.
+    sigmoid_wbufs : dict or None
+        Unused (kept for API compatibility).
+    """
     x_info = tensors[node.input[0]]
-    x = _ensure_cpu(dev, x_info)
-    result = 1.0 / (1.0 + np.exp(-x))
-    tensors[node.output[0]] = TensorInfo(
-        name=node.output[0], shape=x_info.shape,
-        state=TensorState.CPU, cpu_data=result.astype(np.float32),
+    out_name = node.output[0]
+    nd_shape = x_info.shape
+    M, N = _as_2d(nd_shape)
+    Mp = pad_m(M)
+    N_aligned = align_up(N, 16)
+
+    # Step 1: Upload sigmoid LUT (once per run)
+    if not lut_uploaded[0]:
+        regcmd_lut = pool.get(REGCMD_LUT_UPLOAD_BYTES)
+        task_buf = pool.get(TASK_SIZE, MEM_TASK)
+        dummy_buf = pool.get(16)
+        ops_lut = regcmd_lut.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, SIGMOID_LE_TABLE, SIGMOID_LO_TABLE,
+                       dummy_dma=dummy_buf.dma_addr)
+        fill_lut_upload_task(task_buf, regcmd_lut.dma_addr)
+        dev.sync_to_device(regcmd_lut)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+        pool.put(dummy_buf)
+        pool.put(regcmd_lut)
+        pool.put(task_buf, MEM_TASK)
+        lut_uploaded[0] = True
+
+    # Step 2: Ensure input is in NPU tiled format
+    if x_info.state == TensorState.CPU:
+        cpu_2d = x_info.cpu_data.reshape(M, N)
+        x_info.npu_buf = _scatter_to_npu(dev, cpu_2d, M, N, N_aligned, Mp,
+                                          pool=pool)
+        x_info.npu_C = N_aligned
+        x_info.npu_Mp = Mp
+        x_info.state = TensorState.NPU
+
+    # Step 3: Allocate output, run DPU+RDMA LUT sigmoid
+    out_buf = pool.get(Mp * N_aligned * 2)
+    out_buf.zero(Mp * N_aligned * 2)
+    dev.sync_to_device(out_buf)
+
+    surf_stride = Mp * 1 * C2 * 2
+
+    regcmd_buf = pool.get(REGCMD_EW_BYTES)
+    task_buf = pool.get(TASK_SIZE, MEM_TASK)
+
+    ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+    gen_lut_execute(
+        ops,
+        cube_w=0, cube_h=Mp - 1, cube_c=N_aligned - 1,
+        src_dma=x_info.npu_buf.dma_addr,
+        dst_dma=out_buf.dma_addr,
+        surf_stride=surf_stride,
+        bn_mul_cfg=0x69120000,
+    )
+    dev.sync_to_device(regcmd_buf)
+
+    fill_ew_task(task_buf, regcmd_buf.dma_addr)
+    dev.sync_to_device(task_buf)
+
+    dev.submit(task_buf, 0x1)
+
+    pool.put(regcmd_buf)
+    pool.put(task_buf, MEM_TASK)
+
+    tensors[out_name] = TensorInfo(
+        name=out_name, shape=nd_shape,
+        state=TensorState.NPU, npu_buf=out_buf,
+        npu_C=N_aligned, npu_Mp=Mp,
     )
 
 
@@ -807,6 +931,10 @@ class CompiledGraph:
 
         # Pre-allocated buffers (freed on .free())
         self._alloc_bufs = []
+        self._pool = _BufferPool(dev)
+
+        # Identity weight cache for sigmoid (keyed by K_aligned)
+        self._sigmoid_wbufs = {}
 
         # Pre-pack initializer weights for MatMul nodes
         self._weight_bufs = {}
@@ -858,6 +986,7 @@ class CompiledGraph:
         dev = self.dev
         tensors: dict[str, TensorInfo] = {}
         self._dyn_weight_cache = {}
+        self._sigmoid_lut_uploaded = [False]
 
         # Seed with graph inputs (keep full N-D shape)
         for name, arr in inputs.items():
@@ -893,19 +1022,19 @@ class CompiledGraph:
             else:
                 results[name] = info.cpu_data
 
-        # Free intermediate NPU buffers
+        # Return intermediate NPU buffers to pool
         for info in tensors.values():
             if info.npu_buf is not None and info.name not in inputs:
                 try:
-                    dev.free(info.npu_buf)
+                    self._pool.put(info.npu_buf)
                 except Exception:
                     pass
 
-        # Free dynamic weight cache
+        # Return dynamic weight cache to pool
         for wbufs in self._dyn_weight_cache.values():
             for wbuf in wbufs:
                 try:
-                    dev.free(wbuf)
+                    self._pool.put(wbuf)
                 except Exception:
                     pass
         self._dyn_weight_cache = {}
@@ -915,18 +1044,22 @@ class CompiledGraph:
     def _exec_node(self, dev, tensors, node):
         """Dispatch a single ONNX node to NPU or CPU."""
         op = node.op_type
+        pool = self._pool
 
         if op == 'MatMul':
             _exec_matmul(dev, tensors, node, self.init_map,
-                         self._weight_bufs, self._dyn_weight_cache)
+                         self._weight_bufs, self._dyn_weight_cache,
+                         pool=pool)
 
         elif op == 'Add':
-            _exec_add(dev, tensors, node, self.init_map, self._bias_bufs)
+            _exec_add(dev, tensors, node, self.init_map, self._bias_bufs,
+                      pool=pool)
 
         elif op == 'Mul':
             kind = _classify_mul(node, self.init_map, tensors)
             if kind == 'scalar':
-                result = _exec_mul_scalar(dev, tensors, node, self.init_map)
+                result = _exec_mul_scalar(dev, tensors, node, self.init_map,
+                                          pool=pool)
                 if result is None:
                     self._exec_mul_cpu(dev, tensors, node)
             else:
@@ -936,7 +1069,10 @@ class CompiledGraph:
             _exec_layer_norm_cpu(dev, tensors, node, self.init_map)
 
         elif op == 'Sigmoid':
-            _exec_sigmoid_cpu(dev, tensors, node, self.init_map)
+            _exec_sigmoid_npu(dev, tensors, node, self.init_map,
+                              pool=pool,
+                              lut_uploaded=self._sigmoid_lut_uploaded,
+                              sigmoid_wbufs=self._sigmoid_wbufs)
 
         elif op == 'Softmax':
             _exec_softmax_cpu(dev, tensors, node, self.init_map)
@@ -995,3 +1131,4 @@ class CompiledGraph:
             except Exception:
                 pass
         self._bias_bufs.clear()
+        self._pool.free_all()
