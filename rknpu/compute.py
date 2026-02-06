@@ -19,7 +19,9 @@ from .regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
     REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     REGCMD_COUNT_LUT_UPLOAD, REGCFG_AMOUNT_LUT_UPLOAD,
+    REGCMD_COUNT_MODE6, REGCFG_AMOUNT_MODE6,
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
+    TASK_ENABLE_MASK_MODE6, TASK_INT_MASK_MODE6, TASK_INT_CLEAR_MODE6,
     TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
@@ -95,6 +97,17 @@ def fill_task(task_buf, regcmd_dma):
     t.int_mask = TASK_INT_MASK
     t.int_clear = TASK_INT_CLEAR
     t.regcfg_amount = REGCFG_AMOUNT
+    t.regcmd_addr = regcmd_dma
+    task_buf.write_bytes(bytes(t))
+
+
+def fill_task_mode6(task_buf, regcmd_dma):
+    """Write a mode 6 Conv task struct (CNA+DPU+DPU_RDMA) into *task_buf*."""
+    t = RknpuTask()
+    t.enable_mask = TASK_ENABLE_MASK_MODE6  # 0x1D includes DPU_RDMA
+    t.int_mask = TASK_INT_MASK_MODE6
+    t.int_clear = TASK_INT_CLEAR_MODE6
+    t.regcfg_amount = REGCFG_AMOUNT_MODE6  # 126 for mode 6
     t.regcmd_addr = regcmd_dma
     task_buf.write_bytes(bytes(t))
 
@@ -1177,6 +1190,142 @@ def conv2d_f32(dev, input_f32, H, W, C, weights_buf, N,
                         output[h, w, seg.n_offset + n] = out[idx]
 
         return output
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# conv2d_f32_mode6: RKNN-compatible mode 6 Conv
+# ---------------------------------------------------------------------------
+
+def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
+                   kH, kW, stride_h, stride_w, pad_h, pad_w, bias=None):
+    """FP32-in / FP32-out conv2d using RKNN's mode 6 (direct spatial convolution).
+
+    This matches RKNN's mode 6 encoding discovered through runtime tracing.
+    Produces bit-exact results with RKNN toolkit.
+
+    Parameters
+    ----------
+    input_f32 : numpy float32 array, shape ``[H, W, C]``
+    weights_buf : Buffer
+        Prepared weight buffer from prepare_conv2d_weights_fp16
+    N : int
+        Number of output channels
+    kH, kW : int
+        Kernel size
+    stride_h, stride_w : int
+        Stride
+    pad_h, pad_w : int
+        Padding (not fully implemented in mode 6 yet)
+    bias : numpy array or None
+        Bias to add, shape [N]
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H_out, W_out, N]``
+    """
+    inp = np.asarray(input_f32, dtype=np.float32).reshape(H, W, C)
+
+    H_out = (H + 2 * pad_h - kH) // stride_h + 1
+    W_out = (W + 2 * pad_w - kW) // stride_w + 1
+    if H_out < 1 or W_out < 1:
+        raise ValueError(f"Conv output dims must be >= 1, got H_out={H_out}, W_out={W_out}")
+
+    C_aligned = align_up(C, 32)
+    K_eff = C_aligned * kH * kW
+    K_eff_aligned = align_up(K_eff, 32)
+    M = H_out * W_out
+
+    # Allocate buffers
+    input_size = K_eff_aligned * M * 2  # FP16
+    output_size = align_up(N, 16) * M * 4  # FP32
+    regcmd_size = REGCMD_COUNT_MODE6 * 8  # mode 6 uses 130 registers
+    task_size = ctypes.sizeof(RknpuTask)
+
+    input_buf = dev.alloc(input_size)
+    output_buf = dev.alloc(output_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        # Prepare input (same as mode 0)
+        inp_fp16 = input_buf.as_np(np.float16, count=K_eff_aligned * M)
+        inp_fp16[:] = 0
+
+        is_1x1 = (kH == 1 and kW == 1 and stride_h == 1 and stride_w == 1 and pad_h == 0 and pad_w == 0)
+
+        if is_1x1:
+            for h in range(H):
+                for w in range(W):
+                    m = h * W + w
+                    for c in range(C):
+                        idx = feature_index(K_eff_aligned, M, 1, 8,
+                                            c + 1, m + 1, 1)
+                        inp_fp16[idx] = np.float16(inp[h, w, c])
+        else:
+            # Spatial conv: im2col
+            for ho in range(H_out):
+                for wo in range(W_out):
+                    m = ho * W_out + wo
+                    for kh in range(kH):
+                        for kw_idx in range(kW):
+                            hi = ho * stride_h + kh - pad_h
+                            wi = wo * stride_w + kw_idx - pad_w
+                            for c in range(C):
+                                val = np.float16(0)
+                                if 0 <= hi < H and 0 <= wi < W:
+                                    val = np.float16(inp[hi, wi, c])
+                                k = (kh * kW + kw_idx) * C_aligned + c
+                                idx = feature_index(K_eff_aligned, M, 1,
+                                                    8, k + 1, m + 1, 1)
+                                inp_fp16[idx] = val
+
+        dev.sync_to_device(input_buf)
+
+        output = np.zeros((H_out, W_out, N), dtype=np.float32)
+
+        # Generate mode 6 RegCmds
+        ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
+        from .regcmd import gen_conv_fp16_mode6
+
+        gen_conv_fp16_mode6(
+            ops, M, K_eff_aligned, N,
+            input_buf.dma_addr,
+            output_buf.dma_addr,
+            kH, kW, stride_h, H_out, W_out
+        )
+
+        # Fill task (mode6 uses DPU_RDMA, needs special task setup)
+        fill_task_mode6(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(N * M * 4)
+        dev.sync_to_device(output_buf)
+
+        # Submit
+        dev.submit(task_buf, 0x7)
+
+        dev.sync_from_device(output_buf)
+        out = output_buf.as_np(np.float32, count=N * M)
+
+        # Read output in feature layout
+        for h in range(H_out):
+            for w in range(W_out):
+                m = h * W_out + w
+                for n in range(N):
+                    idx = feature_index(N, M, 1, 4, n + 1, m + 1, 1)
+                    output[h, w, n] = out[idx]
+
+        # Add bias if provided
+        if bias is not None:
+            output = output + bias.reshape(1, 1, -1)
+
+        return output
+
     finally:
         dev.free(input_buf)
         dev.free(output_buf)

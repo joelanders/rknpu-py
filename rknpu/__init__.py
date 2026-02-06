@@ -44,6 +44,7 @@ from .compute import (
     prepare_weights_bf16,
     prepare_weights_int16,
     conv2d_f32,
+    conv2d_f32_mode6,
     prepare_conv2d_weights_fp16,
     pool_f32,
 )
@@ -63,7 +64,7 @@ __all__ = [
     "elementwise_add_vec_f32", "elementwise_mul_vec_f32",
     "scalar_mul_f32", "tanh_f32", "gelu_f32",
     "prepare_weights_fp16", "prepare_weights_bf16", "prepare_weights_int16",
-    "conv2d_f32", "prepare_conv2d_weights_fp16",
+    "conv2d_f32", "conv2d_f32_mode6", "prepare_conv2d_weights_fp16",
     "pool_f32",
     "CapturedJit", "CPURunner", "NPURunner", "ExecItem",
     "MTilingStrategy", "NTilingStrategy", "apply_pc_chaining", "_compute_m_tile",
