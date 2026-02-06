@@ -14,6 +14,8 @@ import os
 
 import numpy as np
 
+from . import debug
+
 # ---------------------------------------------------------------------------
 # Memory type flags
 # ---------------------------------------------------------------------------
@@ -236,6 +238,60 @@ class Buffer:
 
 
 # ---------------------------------------------------------------------------
+# Mock Buffer (for DRY_RUN mode)
+# ---------------------------------------------------------------------------
+
+class MockBuffer:
+    """A fake DMA buffer for dry-run mode.
+
+    Mimics Buffer API but doesn't require actual hardware.
+    Uses a bytearray for backing storage.
+    """
+
+    __slots__ = ("handle", "obj_addr", "dma_addr", "size", "_data", "_mock_addr_counter")
+
+    # Class-level counter for generating unique fake DMA addresses
+    _next_dma_addr = 0xffff0000
+
+    def __init__(self, size=0):
+        self.size = size
+        self._data = bytearray(size)
+        # Generate a fake DMA address
+        self.dma_addr = MockBuffer._next_dma_addr
+        MockBuffer._next_dma_addr -= 0x1000  # Allocate in 4KB chunks
+        self.handle = 1  # Fake handle
+        self.obj_addr = 0xffff000000000000  # Fake object address
+
+    @property
+    def valid(self):
+        return True
+
+    def _get_mmap(self):
+        """Provide mmap-like interface for compatibility."""
+        # Return memoryview of the data
+        return memoryview(self._data)
+
+    def _set_mmap(self, value):
+        """Allow setting _mmap to None for cleanup compatibility."""
+        pass  # Ignore, we don't need to cleanup
+
+    _mmap = property(_get_mmap, _set_mmap)
+
+    def as_np(self, dtype=np.uint8, count=-1):
+        """Return a writable numpy array viewing the data."""
+        return np.frombuffer(self._data, dtype=dtype, count=count)
+
+    def zero(self, nbytes=None):
+        """Zero (part of) the buffer."""
+        n = nbytes if nbytes is not None else self.size
+        self._data[:n] = bytes(n)
+
+    def write_bytes(self, data, offset=0):
+        """Write raw bytes into the buffer."""
+        self._data[offset:offset + len(data)] = data
+
+
+# ---------------------------------------------------------------------------
 # Device
 # ---------------------------------------------------------------------------
 
@@ -282,12 +338,21 @@ class Device:
         dev.sync_to_device(buf)
         dev.free(buf)
         dev.close()
+
+    DRY_RUN Mode:
+        Set RKNPU_DRY_RUN=1 environment variable to enable dry-run mode.
+        In dry-run mode, no actual hardware operations are performed.
     """
 
     def __init__(self):
-        self.fd = self._find_device()
-        if self.fd < 0:
-            raise RuntimeError("Could not find an rknpu DRM device")
+        self.dry_run = debug.DRY_RUN
+        if self.dry_run:
+            print("\033[93m[Device] DRY_RUN MODE: No actual hardware operations will be performed\033[0m")
+            self.fd = -1  # No real device
+        else:
+            self.fd = self._find_device()
+            if self.fd < 0:
+                raise RuntimeError("Could not find an rknpu DRM device")
 
     # -- device discovery --------------------------------------------------
 
@@ -316,6 +381,12 @@ class Device:
 
         Returns a :class:`Buffer`; raises if the kernel allocation fails.
         """
+        if self.dry_run:
+            # Dry-run mode: use mock buffer
+            buf = MockBuffer(size=size)
+            debug.log_alloc(buf)
+            return buf
+
         # Step 1: create kernel DMA memory.
         mc = _RknpuMemCreate(flags=flags, size=size)
         try:
@@ -347,13 +418,15 @@ class Device:
             self._destroy_handle(handle, obj_addr)
             raise RuntimeError(f"mmap failed: {exc}") from exc
 
-        return Buffer(
+        buf = Buffer(
             handle=handle,
             obj_addr=obj_addr,
             dma_addr=dma_addr,
             size=size,
             mapped=mapped,
         )
+        debug.log_alloc(buf)
+        return buf
 
     def free(self, buf):
         """Free a DMA buffer."""
@@ -362,11 +435,14 @@ class Device:
         # "cannot close exported pointers exist".  Setting to None drops
         # our reference; the GC will unmap once all views are collected.
         buf._mmap = None
-        if buf.handle != 0:
+        if buf.handle != 0 and not self.dry_run:
             self._destroy_handle(buf.handle, buf.obj_addr)
             buf.handle = 0
 
     def _destroy_handle(self, handle, obj_addr):
+        if self.dry_run:
+            # Skip actual hardware operation
+            return
         md = _RknpuMemDestroy(handle=handle, obj_addr=obj_addr)
         try:
             fcntl.ioctl(self.fd, _CMD_MEM_DESTROY, md)
@@ -375,9 +451,13 @@ class Device:
 
     # -- cache sync --------------------------------------------------------
 
-    def sync_to_device(self, buf):
+    def sync_to_device(self, buf, label=""):
         """Flush CPU caches so the NPU sees the latest data."""
         if buf.obj_addr == 0:
+            return
+        debug.log_sync_to_device(buf, label)
+        if self.dry_run:
+            # Skip actual hardware operation
             return
         ms = _RknpuMemSync(flags=SYNC_TO_DEVICE, obj_addr=buf.obj_addr, size=buf.size)
         try:
@@ -385,15 +465,20 @@ class Device:
         except OSError as exc:
             raise RuntimeError(f"SYNC_TO_DEVICE failed: {exc}") from exc
 
-    def sync_from_device(self, buf):
+    def sync_from_device(self, buf, label=""):
         """Invalidate CPU caches so the CPU sees NPU-written data."""
         if buf.obj_addr == 0:
+            return
+        if self.dry_run:
+            # Skip actual hardware operation
+            debug.log_sync_from_device(buf, label)
             return
         ms = _RknpuMemSync(flags=SYNC_FROM_DEVICE, obj_addr=buf.obj_addr, size=buf.size)
         try:
             fcntl.ioctl(self.fd, _CMD_MEM_SYNC, ms)
         except OSError:
             pass  # match C behaviour: sync_from_device ignores errors
+        debug.log_sync_from_device(buf, label)
 
     # -- task submission ---------------------------------------------------
 
@@ -450,6 +535,15 @@ class Device:
                 sub.subcore_task[core_idx].task_number = n
                 offset += n
 
+        # Log before submitting
+        task_bytes = bytes(task_buf._mmap[:task_buf.size])
+        debug.log_submit(sub, task_bytes, core_mask)
+
+        if self.dry_run:
+            # Skip actual hardware submission
+            print(f"\033[93m[Device] DRY_RUN: Skipping submit to NPU (core_mask=0x{core_mask:x})\033[0m")
+            return
+
         try:
             fcntl.ioctl(self.fd, _CMD_SUBMIT, sub)
         except OSError as exc:
@@ -463,6 +557,11 @@ class Device:
 
     def reset(self):
         """Reset the NPU."""
+        debug.log_reset()
+        if self.dry_run:
+            # Skip actual hardware reset
+            print("\033[93m[Device] DRY_RUN: Skipping NPU reset\033[0m")
+            return
         act = _RknpuAction(flags=ACT_RESET)
         try:
             fcntl.ioctl(self.fd, _CMD_ACTION, act)

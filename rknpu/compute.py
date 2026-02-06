@@ -14,6 +14,7 @@ import numpy as np
 from .device import (
     RknpuTask, MEM_TASK,
 )
+from . import debug
 from .regcmd import (
     REGCMD_COUNT, REGCFG_AMOUNT, REGCMD_COUNT_PPU, REGCFG_AMOUNT_PPU,
     REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
@@ -333,6 +334,7 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
     -------
     numpy float32 array, shape ``[M, N]``
     """
+    debug.log_section(f"matmul_fp16 M={M}, K={K}, N={N}, relu={relu}, core_mask=0x{core_mask:x}")
     if M < 1 or K < 1 or N < 1:
         raise ValueError(f"Dimensions must be >= 1, got M={M}, K={K}, N={N}")
     K_aligned = align_up(K, 32)
@@ -362,7 +364,8 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
         inp = input_buf.as_np(np.float16, count=Mp * K_aligned)
         src = np.asarray(A_fp16, dtype=np.float16).reshape(M, K)
         _scatter_to_feature(inp, src, M, K, K_aligned, Mp, C2_in)
-        dev.sync_to_device(input_buf)
+        debug.log_numpy_array(src, f"Input after FP16 cast (M={M}, K={K})")
+        dev.sync_to_device(input_buf, label="input_buf")
 
         C = np.zeros((M, N), dtype=np.float32)
 
@@ -380,16 +383,22 @@ def matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask=0x7, relu=False):
                 relu=relu,
             )
 
+            debug.log_regcmd(regcmd_buf,
+                f"matmul_fp16 segment {seg.core} (M={M}, K_aligned={K_aligned}, "
+                f"N={seg.n_size}, n_aligned={n_aligned}, offset={seg.n_offset})",
+                count=REGCMD_COUNT)
+            debug.log_task_struct(bytes(task_buf._mmap[:ctypes.sizeof(RknpuTask)]), f"CNA+DPU Task core {seg.core}")
+
             fill_task(task_buf, regcmd_buf.dma_addr)
-            dev.sync_to_device(regcmd_buf)
-            dev.sync_to_device(task_buf)
+            dev.sync_to_device(regcmd_buf, label=f"regcmd_buf segment {seg.core}")
+            dev.sync_to_device(task_buf, label=f"task_buf segment {seg.core}")
 
             output_buf.zero(Mp * n_aligned * 4)
-            dev.sync_to_device(output_buf)
+            dev.sync_to_device(output_buf, label=f"output_buf segment {seg.core}")
 
             dev.submit(task_buf, 1 << seg.core)
 
-            dev.sync_from_device(output_buf)
+            dev.sync_from_device(output_buf, label=f"output_buf after segment {seg.core}")
             out = output_buf.as_np(np.float32, count=Mp * n_aligned)
             tile_out = _gather_from_feature(out, M, seg.n_size, n_aligned, Mp, C2_out)
             C[:, seg.n_offset:seg.n_offset + seg.n_size] = tile_out
@@ -763,12 +772,17 @@ def matmul_f32(dev, A, weights_buf, N, core_mask=0x7, relu=False):
     -------
     numpy float32 array, shape ``[M, N]``
     """
+    debug.log_section("matmul_f32 START")
     A = np.asarray(A, dtype=np.float32)
     if A.ndim != 2:
         raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
     M, K = A.shape
+    debug.log_numpy_array(A, f"Input A (M={M}, K={K})")
     A_fp16 = A.astype(np.float16)
-    return matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask, relu=relu)
+    result = matmul_fp16(dev, A_fp16, M, K, weights_buf, N, core_mask, relu=relu)
+    debug.log_numpy_array(result, f"Output C (M={M}, N={N})")
+    debug.log_input_output(A, result, "matmul_f32 COMPLETE")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1218,6 +1232,8 @@ def elementwise_add_f32(dev, A_f32, B_f32):
     -------
     numpy float32 array, shape ``[H, C]``
     """
+    debug.log_section("elementwise_add_f32 START")
+
     A = np.asarray(A_f32, dtype=np.float32)
     B = np.asarray(B_f32, dtype=np.float32)
     if A.shape != B.shape:
@@ -1265,8 +1281,13 @@ def elementwise_add_f32(dev, A_f32, B_f32):
         a_fp16[idx] = A.astype(np.float16).ravel()
         b_fp16[idx] = B.astype(np.float16).ravel()
 
-        dev.sync_to_device(input_a_buf)
-        dev.sync_to_device(input_b_buf)
+        debug.log_numpy_array(A, "Raw input A (FP32)", show_all=True)
+        debug.log_numpy_array(B, "Raw input B (FP32)", show_all=True)
+        debug.log_numpy_array(a_fp16[idx].reshape(H, C), "Input A scattered to NPU layout (FP16)", show_all=True)
+        debug.log_numpy_array(b_fp16[idx].reshape(H, C), "Input B scattered to NPU layout (FP16)", show_all=True)
+
+        dev.sync_to_device(input_a_buf, label="input_a_buf")
+        dev.sync_to_device(input_b_buf, label="input_b_buf")
 
         # Generate register commands
         ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
@@ -1277,9 +1298,12 @@ def elementwise_add_f32(dev, A_f32, B_f32):
             output_buf.dma_addr,
         )
 
+        debug.log_regcmd(regcmd_buf, f"elementwise_add (H={H}, C={C})", count=REGCMD_COUNT_EW)
+        debug.log_task_struct(bytes(task_buf._mmap[:ctypes.sizeof(RknpuTask)]), "EW Task")
+
         fill_ew_task(task_buf, regcmd_buf.dma_addr)
-        dev.sync_to_device(regcmd_buf)
-        dev.sync_to_device(task_buf)
+        dev.sync_to_device(regcmd_buf, label="regcmd_buf")
+        dev.sync_to_device(task_buf, label="task_buf")
         output_buf.zero(buf_size)
         dev.sync_to_device(output_buf)
 
@@ -1287,11 +1311,14 @@ def elementwise_add_f32(dev, A_f32, B_f32):
         dev.submit(task_buf, 0x1)
 
         # Gather output FP16 -> FP32
-        dev.sync_from_device(output_buf)
+        dev.sync_from_device(output_buf, label="output_buf")
         out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
         result = np.zeros((H, C), dtype=np.float32)
         result[:] = out_fp16[idx].reshape(H, C).astype(np.float32)
 
+        debug.log_numpy_array(out_fp16[idx].reshape(H, C), "Output from NPU (FP16)", show_all=True)
+        debug.log_numpy_array(result, "Final output (FP32)", show_all=True)
+        debug.log_input_output(A, result, "elementwise_add_f32 COMPLETE")
         return result
     finally:
         dev.free(input_a_buf)
