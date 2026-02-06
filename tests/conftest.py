@@ -65,6 +65,20 @@ def fp16_ref(A, W):
     return A.astype(np.float16).astype(np.float32) @ W.astype(np.float16).astype(np.float32)
 
 
+def assert_close(name, result, reference, tolerance, extra=""):
+    """Compare result vs reference, print PASS/FAIL, and assert on failure."""
+    max_err = np.max(np.abs(result - reference))
+    mean_err = np.mean(np.abs(result - reference))
+    tag = f"  {name}"
+    if extra:
+        tag += f" {extra}"
+    tag += f" ... max_err={max_err:.6f}  mean_err={mean_err:.6f}  "
+    ok = max_err < tolerance
+    print(f"{tag}{'PASS' if ok else 'FAIL'}")
+    assert ok, f"{name} {extra}: max_err={max_err:.6f} > tolerance={tolerance}"
+    return True
+
+
 def expect_error(exc_type, fn, label):
     """Return True if *fn* raises *exc_type*."""
     try:

@@ -1152,22 +1152,16 @@ def gen_matmul_int8_requant(ops, M, K, N, input_dma, weights_dma, output_dma,
 # ---------------------------------------------------------------------------
 
 def gen_conv_fp16(ops, M, K, N, input_dma, weights_dma, output_dma,
-                  fp16_output=False, relu=False, conv_mode=RKNN_CONV_MODE):
-    """Generate 112 register commands for FP16 conv (via matmul path).
+                  fp16_output=False, relu=False):
+    """Generate 112 register commands for FP16 conv (via im2col+matmul path).
 
     Conv2d is flattened to matmul: M = H_out*W_out, K = C*kH*kW (aligned).
-
-    Parameters
-    ----------
-    conv_mode : int
-        Convolution operation mode. Use RKNN_CONV_MODE (6) to match RKNN's
-        direct spatial convolution, or DIRECT_CONV (0) for im2col+matmul.
+    Uses DIRECT_CONV (mode 0) since input is already im2col'd.
+    For direct spatial convolution, use gen_conv_fp16_mode6 instead.
     """
     cna, core, dpu = fill_matmul_descriptors(
         M, K, N, input_dma, weights_dma, output_dma, relu, PREC_FP16_CFG,
     )
-    # Override conv_mode to match RKNN's behavior
-    cna.conv_mode = conv_mode
     if fp16_output:
         dpu.out_precision = PREC_FLOAT16
         dpu.fp32tofp16_en = 1
@@ -1187,45 +1181,56 @@ def gen_conv_int8(ops, M, K, N, input_dma, weights_dma, output_dma,
     gen_cna_dpu_regcmds(ops, cna, core, dpu)
 
 
-def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
-                        kH, kW, stride, H_out, W_out, fp16_output=False, relu=False):
+def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
+                        kH, kW, stride, H_out, W_out, H_in=32, W_in=32,
+                        fp16_output=False, relu=False):
     """Generate register commands for FP16 conv using RKNN's mode 6.
 
-    This matches RKNN's mode 6 template exactly (byte-for-byte from conv_16_3_32_1x1 trace).
-    Only input_dma and output_dma are modified at runtime.
+    Mode 6 is the direct spatial convolution path used by RKNN.  Register
+    formulas were decoded by comparing 5 conv traces with varying kH, kW,
+    N, and stride (all with C=3, H_in=W_in=32).
 
     Parameters
     ----------
-    M, K, N : int
-        Computed values (kept for API compatibility but not used)
-    input_dma, output_dma : int
-        DMA addresses (patched at runtime by RKNN driver)
-    kH, kW, stride, H_out, W_out : int
-        Convolution parameters (template is hardcoded for 1x1 kernels for now)
+    M : int  — H_out * W_out
+    K : int  — C_aligned * kH * kW (aligned to 32)
+    N : int  — output channels
+    input_dma, weights_dma, output_dma : int  — DMA addresses
+    kH, kW : int  — kernel size
+    stride : int  — stride (both H and W)
+    H_out, W_out : int  — output spatial dims
+    H_in, W_in : int  — input spatial dims (default 32)
     """
-    # RKNN template from conv_16_3_32_1x1 - exact byte-for-byte match
-    # Only input_dma (index 26) and output_dma (runtime patched) vary
+    import math
+    N_aligned = _align_up(N, 16)
+    M_padded = pad_m(M)
+
+    # Decoded formulas (verified against 5 RKNN traces)
+    conv_con2 = 0x200 | (math.ceil(kH / stride) << 4)
+    conv_con3 = 9 * stride
+    data_size0 = (H_in << 16) | (H_in - stride + 1 if stride > 1 else H_in)
+    cbuf_con1 = W_in * (W_in - stride + 1)
 
     # CNA registers
-    ops[0] = npuop(0x0201, 0x000000b1, 0x1040)  # CBUF_CON0
-    ops[1] = npuop(0x0201, 0x00000000, 0x1104)  # DCOMP_REGNUM
-    ops[2] = npuop(0x0201, 0x00000000, 0x1100)  # DCOMP_CTRL
-    ops[3] = npuop(0x0201, 0x6000a120, 0x100c)  # CONV_CON1 (K=32 encoded)
-    ops[4] = npuop(0x1001, 0x0000000e, 0x4004)  # DPU S_POINTER
-    ops[5] = npuop(0x2001, 0x0000000e, 0x5004)  # DPU_RDMA S_POINTER
-    ops[6] = npuop(0x0201, 0x6000a120, 0x100c)  # CONV_CON1 repeat
-    ops[7] = npuop(0x0201, 0x00000210, 0x1010)  # CONV_CON2 (kH=1)
-    ops[8] = npuop(0x0201, 0x00000009, 0x1014)  # CONV_CON3
-    ops[9] = npuop(0x0201, 0x00200020, 0x1020)  # DATA_SIZE0
-    ops[10] = npuop(0x0201, 0x00020008, 0x1024)  # DATA_SIZE1
-    ops[11] = npuop(0x0201, 0x00000020, 0x1028)  # DATA_SIZE2 (H_out=32)
-    ops[12] = npuop(0x0201, 0x00000400, 0x102c)  # DATA_SIZE3 (M=1024)
-    ops[13] = npuop(0x0201, 0x00000100, 0x1030)  # WEIGHT_SIZE0
-    ops[14] = npuop(0x0201, 0x00000010, 0x1034)  # WEIGHT_SIZE1
-    ops[15] = npuop(0x0201, 0x01010010, 0x1038)  # WEIGHT_SIZE2
-    ops[16] = npuop(0x0201, 0x000000b1, 0x1040)  # CBUF_CON0 repeat
-    ops[17] = npuop(0x0201, 0x00000400, 0x1044)  # CBUF_CON1
-    ops[18] = npuop(0x0201, 0x0000000b, 0x104c)  # CVT_CON0
+    ops[0] = npuop(0x0201, 0x000000b1, 0x1040)           # CBUF_CON0
+    ops[1] = npuop(0x0201, 0x00000000, 0x1104)           # DCOMP_REGNUM
+    ops[2] = npuop(0x0201, 0x00000000, 0x1100)           # DCOMP_CTRL
+    ops[3] = npuop(0x0201, 0x6000a120, 0x100c)           # CONV_CON1 (constant for C_aligned=32)
+    ops[4] = npuop(0x1001, 0x0000000e, 0x4004)           # DPU S_POINTER
+    ops[5] = npuop(0x2001, 0x0000000e, 0x5004)           # DPU_RDMA S_POINTER
+    ops[6] = npuop(0x0201, 0x6000a120, 0x100c)           # CONV_CON1 repeat
+    ops[7] = npuop(0x0201, conv_con2, 0x1010)             # CONV_CON2
+    ops[8] = npuop(0x0201, conv_con3, 0x1014)             # CONV_CON3
+    ops[9] = npuop(0x0201, data_size0, 0x1020)            # DATA_SIZE0
+    ops[10] = npuop(0x0201, 0x00020008, 0x1024)           # DATA_SIZE1 (constant for C_aligned=32)
+    ops[11] = npuop(0x0201, H_out, 0x1028)                # DATA_SIZE2
+    ops[12] = npuop(0x0201, M, 0x102c)                    # DATA_SIZE3
+    ops[13] = npuop(0x0201, N * K // 2, 0x1030)           # WEIGHT_SIZE0
+    ops[14] = npuop(0x0201, K // 2, 0x1034)               # WEIGHT_SIZE1
+    ops[15] = npuop(0x0201, (kH << 24) | (kW << 16) | N, 0x1038)  # WEIGHT_SIZE2
+    ops[16] = npuop(0x0201, 0x000000b1, 0x1040)           # CBUF_CON0 repeat
+    ops[17] = npuop(0x0201, cbuf_con1, 0x1044)            # CBUF_CON1
+    ops[18] = npuop(0x0201, 0x0000000b, 0x104c)           # CVT_CON0
     ops[19] = npuop(0x0201, 0x00010000, 0x1050)
     ops[20] = npuop(0x0201, 0x00010000, 0x1054)
     ops[21] = npuop(0x0201, 0x00010000, 0x1058)
@@ -1233,17 +1238,17 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
     ops[23] = npuop(0x0201, 0x00000000, 0x1060)
     ops[24] = npuop(0x0201, 0x00000000, 0x1064)
     ops[25] = npuop(0x0201, 0x00000000, 0x1068)
-    ops[26] = npuop(0x0201, 0x00000000, 0x1070)  # FEATURE_DATA_ADDR (runtime patched to input_dma)
+    ops[26] = npuop(0x0201, input_dma & 0xFFFFFFFF, 0x1070)   # FEATURE_DATA_ADDR
     ops[27] = npuop(0x0201, 0x00000000, 0x1074)
     ops[28] = npuop(0x0201, 0x000f000f, 0x1078)
     ops[29] = npuop(0x0201, 0x00000020, 0x107c)
     ops[30] = npuop(0x0201, 0x000003e0, 0x1080)
-    ops[31] = npuop(0x0201, 0x00200020, 0x1084)
+    ops[31] = npuop(0x0201, data_size0, 0x1084)            # mirrors DATA_SIZE0
     ops[32] = npuop(0x0201, 0x00000008, 0x1088)
-    ops[33] = npuop(0x0201, 0x00000000, 0x1100)  # DCOMP_CTRL repeat
-    ops[34] = npuop(0x0201, 0x00000000, 0x1104)  # DCOMP_REGNUM repeat
+    ops[33] = npuop(0x0201, 0x00000000, 0x1100)           # DCOMP_CTRL repeat
+    ops[34] = npuop(0x0201, 0x00000000, 0x1104)           # DCOMP_REGNUM repeat
     ops[35] = npuop(0x0201, 0x00000000, 0x1110)
-    ops[36] = npuop(0x0201, 0x00000000, 0x1140)
+    ops[36] = npuop(0x0201, weights_dma & 0xFFFFFFFF, 0x1140)  # WEIGHT_ADDR
     ops[37] = npuop(0x0201, 0x00000000, 0x1144)
     ops[38] = npuop(0x0201, 0x00000000, 0x1148)
     ops[39] = npuop(0x0201, 0x00000000, 0x114c)
@@ -1262,43 +1267,42 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
     ops[52] = npuop(0x0201, 0x00000000, 0x1180)
     ops[53] = npuop(0x0201, 0x00000000, 0x1184)
 
-    # CORE registers (indices 54-58) - 6 registers total
+    # CORE registers
     ops[54] = npuop(0x0801, 0x00000200, 0x3010)
-    ops[55] = npuop(0x0801, 0x001f001f, 0x3014)
-    ops[56] = npuop(0x0801, 0x0000000f, 0x3018)
-    ops[57] = npuop(0x0801, 0x00000000, 0x301c)  # Missing in my original impl!
-    ops[58] = npuop(0x0801, 0x00000000, 0x3030)  # Missing in my original impl!
+    ops[55] = npuop(0x0801, ((H_out - 1) << 16) | (H_out - 1), 0x3014)
+    ops[56] = npuop(0x0801, N_aligned - 1, 0x3018)
+    ops[57] = npuop(0x0801, 0x00000000, 0x301c)
+    ops[58] = npuop(0x0801, 0x00000000, 0x3030)
 
-    # DPU registers (indices 59-108)
+    # DPU registers
     ops[59] = npuop(0x1001, 0x000001e4, 0x400c)
     ops[60] = npuop(0x1001, 0x48000002, 0x4010)
     ops[61] = npuop(0x1001, 0x00000000, 0x4014)
     ops[62] = npuop(0x1001, 0x00000000, 0x4020)
-    ops[63] = npuop(0x1001, 0x00004000, 0x4024)
-    ops[64] = npuop(0x1001, 0x0000001f, 0x4030)  # W_out-1
-    ops[65] = npuop(0x1001, 0x0000001f, 0x4034)  # H_out-1
+    ops[63] = npuop(0x1001, M_padded * 16, 0x4024)         # DPU output stride
+    ops[64] = npuop(0x1001, W_out - 1, 0x4030)             # COL_O_THD
+    ops[65] = npuop(0x1001, H_out - 1, 0x4034)             # ROW_O_THD
     ops[66] = npuop(0x1001, 0x00000000, 0x4038)
-    ops[67] = npuop(0x1001, 0x000f000f, 0x403c)
+    ops[67] = npuop(0x1001, ((N - 1) << 16) | (N_aligned - 1), 0x403c)
     ops[68] = npuop(0x1001, 0x00020150, 0x4040)
     ops[69] = npuop(0x1001, 0x00000000, 0x4044)
     ops[70] = npuop(0x1001, 0x00000000, 0x4048)
     ops[71] = npuop(0x1001, 0x00000000, 0x404c)
-    ops[72] = npuop(0x1001, 0x00000126, 0x4050)  # NOT M-1! Different encoding
+    ops[72] = npuop(0x1001, 0x00000126, 0x4050)            # constant (not fully decoded)
     ops[73] = npuop(0x1001, 0x00000000, 0x4054)
-    ops[74] = npuop(0x1001, 0x0000000f, 0x4058)
-    ops[75] = npuop(0x1001, 0x001f001f, 0x405c)
+    ops[74] = npuop(0x1001, N_aligned - 1, 0x4058)
+    ops[75] = npuop(0x1001, ((H_out - 1) << 16) | (H_out - 1), 0x405c)
     ops[76] = npuop(0x1001, 0x00000053, 0x4060)
     ops[77] = npuop(0x1001, 0x00000000, 0x4064)
     ops[78] = npuop(0x1001, 0x00000000, 0x4068)
     ops[79] = npuop(0x1001, 0x00000000, 0x406c)
-    ops[80] = npuop(0x1001, 0x00000383, 0x4070)
+    ops[80] = npuop(0x1001, 0x00000383, 0x4070)            # constant across traces
     ops[81] = npuop(0x1001, 0x00000000, 0x4074)
     ops[82] = npuop(0x1001, 0x00000001, 0x4078)
     ops[83] = npuop(0x1001, 0x00000000, 0x407c)
     ops[84] = npuop(0x1001, 0x00000000, 0x4080)
-    ops[85] = npuop(0x1001, 0x00010001, 0x4084)  # OUTPUT DMA (runtime patched)
+    ops[85] = npuop(0x1001, output_dma & 0xFFFFFFFF, 0x4084)  # OUTPUT_ADDR
     ops[86] = npuop(0x1001, 0x00000000, 0x4088)
-    # Note: 0x408c is skipped in RKNN template
     ops[87] = npuop(0x1001, 0x00000000, 0x4090)
     ops[88] = npuop(0x1001, 0x00000000, 0x4094)
     ops[89] = npuop(0x1001, 0x00000000, 0x4098)
@@ -1307,10 +1311,8 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
     ops[92] = npuop(0x1001, 0x00000000, 0x40a4)
     ops[93] = npuop(0x1001, 0x00000000, 0x40a8)
     ops[94] = npuop(0x1001, 0x00000000, 0x40ac)
-    # Note: 0x40b0-0x40bc are skipped
-    ops[95] = npuop(0x1001, 0x00008000, 0x40c0)
+    ops[95] = npuop(0x1001, M_padded * 32, 0x40c0)         # C_aligned=32 for now
     ops[96] = npuop(0x1001, 0x00000000, 0x40c4)
-    # Note: 0x40c8-0x40fc are skipped
     ops[97] = npuop(0x1001, 0x00000000, 0x4100)
     ops[98] = npuop(0x1001, 0x00000000, 0x4104)
     ops[99] = npuop(0x1001, 0x00000000, 0x4108)
@@ -1324,10 +1326,10 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
     ops[107] = npuop(0x1001, 0x00000000, 0x4128)
     ops[108] = npuop(0x1001, 0x00000000, 0x412c)
 
-    # DPU_RDMA registers (indices 109-125)
-    ops[109] = npuop(0x2001, 0x0000001f, 0x500c)
-    ops[110] = npuop(0x2001, 0x0000001f, 0x5010)
-    ops[111] = npuop(0x2001, 0x0000000f, 0x5014)
+    # DPU_RDMA registers
+    ops[109] = npuop(0x2001, W_out - 1, 0x500c)
+    ops[110] = npuop(0x2001, H_out - 1, 0x5010)
+    ops[111] = npuop(0x2001, N_aligned - 1, 0x5014)
     ops[112] = npuop(0x2001, 0x00000000, 0x5018)
     ops[113] = npuop(0x2001, 0x00000002, 0x501c)
     ops[114] = npuop(0x2001, 0x00000000, 0x5020)
@@ -1343,17 +1345,11 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, output_dma,
     ops[124] = npuop(0x2001, 0x01010101, 0x5068)
     ops[125] = npuop(0x2001, 0x00000000, 0x506c)
 
-    # PC control tail (indices 126-129)
-    ops[126] = npuop(0x0000, 0x00000000, 0x0000)  # OP_NONE
-    ops[127] = npuop(0x0101, 0x00000000, 0x0014)  # OP_REG_PC, PC_REGISTER_AMOUNTS
-    ops[128] = npuop(0x0041, 0x00000000, 0x0000)  # OP_40
-    ops[129] = npuop(0x0081, 0x0000001d, 0x0008)  # OP_ENABLE, mask=0x1d (CNA only?)
-
-    # Runtime patching for DMA addresses
-    # Index 26 (0x1070): input_dma
-    ops[26] = npuop(0x0201, input_dma & 0xFFFFFFFF, 0x1070)
-    # Index 85 (0x4084): output_dma
-    ops[85] = npuop(0x1001, output_dma & 0xFFFFFFFF, 0x4084)
+    # PC control tail
+    ops[126] = npuop(0x0000, 0x00000000, 0x0000)          # OP_NONE
+    ops[127] = npuop(0x0101, 0x00000000, 0x0014)          # PC_REGISTER_AMOUNTS
+    ops[128] = npuop(0x0041, 0x00000000, 0x0000)          # OP_40
+    ops[129] = npuop(0x0081, 0x0000001d, 0x0008)          # OP_ENABLE
 
 
 # ---------------------------------------------------------------------------

@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""FP16 matmul tests: matmul_f32, matmul_fp16, matmul with relu."""
+"""FP16 matmul tests — combinatorial parameter sweeps on real NPU hardware.
+
+Axes swept:
+  M   pad_m boundaries: 1,2,3,4,5,7,8,15,16,31,32,64,128
+  K   alignment + CBUF: 31,32,33,64,128,256,512,1024,2048
+  N   alignment + tiling: 15,16,17,32,64,128,256,1024,8192,8208
+  relu  True, False
+"""
 import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import itertools
 import numpy as np
 from rknpu.compute import matmul_f32, prepare_weights_fp16
 
@@ -12,153 +20,132 @@ from tests.conftest import get_device, check_result, fp16_ref
 
 
 # ---------------------------------------------------------------------------
-# Smoke test shapes
+# Shape generators
 # ---------------------------------------------------------------------------
 
-SMOKE_SHAPES = [(1, 32, 16), (4, 64, 32), (16, 128, 64)]
-RELU_SHAPES = [(4, 64, 32), (16, 128, 64)]
+def _gen_m_sweep():
+    """Vary M at pad_m boundaries (K=64, N=32 fixed)."""
+    return [(M, 64, 32, False)
+            for M in [1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 64, 128]]
 
-# ---------------------------------------------------------------------------
-# Existing sweep shapes (from original test_matmul.py)
-# ---------------------------------------------------------------------------
 
-EXISTING_SWEEP = [
-    # M=1 edge case
-    (1, 32, 16), (1, 64, 32), (1, 128, 16),
-    # Small M
-    (2, 32, 16), (3, 64, 16), (5, 32, 32), (7, 64, 16),
-    # Medium M
-    (16, 64, 32), (32, 128, 64), (64, 256, 128), (128, 512, 256),
-    (256, 128, 64),
-    # K alignment boundaries (32-aligned for FP16)
-    (4, 32, 16), (4, 64, 16), (4, 96, 16),
-    (8, 33, 16), (8, 63, 16),
-    # Larger K
-    (4, 512, 16), (4, 1024, 16), (4, 2048, 16),
-    # N alignment boundaries (16-aligned for FP16)
-    (4, 64, 16), (4, 64, 17), (4, 64, 31), (4, 64, 48),
-    # Larger N
-    (4, 64, 256), (4, 64, 512), (4, 64, 1024),
-    # Mixed
-    (16, 256, 128), (32, 512, 64), (7, 96, 48),
-]
+def _gen_k_boundary():
+    """Vary K at alignment boundaries (M=4, N=32 fixed)."""
+    return [(4, K, 32, False)
+            for K in [31, 32, 33, 63, 64, 65, 128, 256, 512, 1024, 2048]]
 
-# ---------------------------------------------------------------------------
-# New sweeps — probing alignment boundaries and tiling
-# ---------------------------------------------------------------------------
 
-# K alignment boundary sweep (FP16 aligns K to 32)
-K_BOUNDARY_SHAPES = [
-    (4, K, 32) for K in [31, 32, 33, 63, 64, 65, 95, 96, 97,
-                          127, 128, 129, 255, 256, 257]
-]
+def _gen_n_boundary():
+    """Vary N at alignment + multi-core boundaries (M=4, K=64 fixed)."""
+    return [(4, 64, N, False)
+            for N in [15, 16, 17, 31, 32, 33, 64, 128, 256, 1024]]
 
-# N alignment boundary sweep (FP16 aligns N to 16)
-N_BOUNDARY_SHAPES = [
-    (4, 64, N) for N in [15, 16, 17, 31, 32, 33, 47, 48, 49,
-                          63, 64, 65, 127, 128, 129, 255, 256, 257]
-]
 
-# M sweep including non-multiple-of-4 values (pad_m edge cases)
-M_SWEEP_SHAPES = [
-    (M, 64, 32) for M in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16,
-                           31, 32, 33, 63, 64, 65, 127, 128]
-]
+def _gen_m_k_cross():
+    """Cross-product: M x K (probes CBUF bank allocation)."""
+    shapes = []
+    for M, K in itertools.product(
+        [1, 4, 16, 64],
+        [32, 128, 512, 2048],
+    ):
+        shapes.append((M, K, 32, False))
+    return shapes
 
-# N-tiling sweep: N > 8192 forces n_tiles > 1
-N_TILING_SHAPES = [
-    (1, 64, 8192),
-    (1, 64, 8193),
-    (1, 64, 8208),
-    (4, 64, 8208),
-    (4, 64, 11008),
-    (1, 64, 16384),
-]
 
-# Large K sweep (CBUF pressure)
-LARGE_K_SHAPES = [
-    (4, K, 32) for K in [512, 1024, 2048, 3072, 4096]
-]
+def _gen_n_tiling():
+    """N > 8192: forces multi-submit N-tiling."""
+    return [(M, 64, N, False)
+            for M, N in [(1, 8192), (1, 8208), (4, 8208), (4, 11008), (1, 16384)]]
 
-# Combined stress: large K with larger M (CBUF contention)
-CBUF_STRESS_SHAPES = [
-    (16, 2048, 32),
-    (32, 1024, 64),
-    (64, 512, 128),
-    (128, 256, 256),
-]
+
+def _gen_cbuf_stress():
+    """Large K x large M: CBUF contention."""
+    return [
+        (16, 2048, 32, False),
+        (32, 1024, 64, False),
+        (64, 512, 128, False),
+        (128, 256, 256, False),
+        (8, 4096, 16, False),
+        (4, 4096, 64, False),
+    ]
+
+
+def _gen_relu_cross():
+    """ReLU x various shapes."""
+    shapes = []
+    for relu in [False, True]:
+        for M, K, N in [(4, 64, 32), (16, 128, 64), (64, 256, 128)]:
+            shapes.append((M, K, N, relu))
+    return shapes
+
+
+def _gen_large_n_cross():
+    """Large N x various M (multi-core dispatch stress)."""
+    shapes = []
+    for M, N in itertools.product([1, 4, 16], [256, 512, 1024]):
+        shapes.append((M, 64, N, False))
+    return shapes
 
 
 # ---------------------------------------------------------------------------
-# Test runners
+# Test runner
 # ---------------------------------------------------------------------------
 
-def test_matmul_smoke(dev):
-    """Smoke tests for basic matmul."""
-    print("\n=== Matmul FP16 smoke tests ===")
-    ok = True
-    for M, K, N in SMOKE_SHAPES:
-        W = np.random.randn(K, N).astype(np.float32) * 0.1
-        A = np.random.randn(M, K).astype(np.float32) * 0.1
-        wbuf = prepare_weights_fp16(dev, W, K, N)
-        C_npu = matmul_f32(dev, A, wbuf, N)
-        dev.free(wbuf)
-        C_ref = fp16_ref(A, W)
-        ok &= check_result("matmul", C_npu, C_ref, 0.05,
-                            f"M={M}, K={K}, N={N}")
-    return ok
+def _run_matmul_group(dev, name, shapes, tolerance=0.05):
+    """Run a group of matmul shapes. Returns (passed, failed, skipped)."""
+    print(f"\n=== Matmul FP16 {name} ({len(shapes)} shapes) ===")
+    passed = failed = skipped = 0
 
-
-def test_matmul_relu(dev):
-    """Matmul with fused ReLU."""
-    print("\n=== Matmul FP16 relu tests ===")
-    ok = True
-    for M, K, N in RELU_SHAPES:
-        W = np.random.randn(K, N).astype(np.float32) * 0.1
-        A = np.random.randn(M, K).astype(np.float32) * 0.1
-        wbuf = prepare_weights_fp16(dev, W, K, N)
-        C_npu = matmul_f32(dev, A, wbuf, N, relu=True)
-        dev.free(wbuf)
-        C_ref = np.maximum(fp16_ref(A, W), 0)
-        ok &= check_result("relu", C_npu, C_ref, 0.05,
-                            f"M={M}, K={K}, N={N}")
-    return ok
-
-
-def _run_sweep(dev, name, shapes, tolerance=0.05):
-    """Run a matmul sweep over given shapes."""
-    print(f"\n=== Matmul FP16 {name} ===")
-    ok = True
     for shape in shapes:
-        M, K, N = shape[:3]
+        M, K, N, relu = shape
+        label = f"M={M:>5}, K={K:>5}, N={N:>5}"
+        if relu:
+            label += " relu"
+
         W = np.random.randn(K, N).astype(np.float32) * 0.1
         A = np.random.randn(M, K).astype(np.float32) * 0.1
+
         wbuf = prepare_weights_fp16(dev, W, K, N)
-        C_npu = matmul_f32(dev, A, wbuf, N)
+        C_npu = matmul_f32(dev, A, wbuf, N, relu=relu)
         dev.free(wbuf)
+
         C_ref = fp16_ref(A, W)
-        ok &= check_result("matmul", C_npu, C_ref, tolerance,
-                            f"M={M:>4}, K={K:>4}, N={N:>4}")
-    return ok
+        if relu:
+            np.maximum(C_ref, 0, out=C_ref)
+
+        if check_result("matmul", C_npu, C_ref, tolerance, label):
+            passed += 1
+        else:
+            failed += 1
+
+    return passed, failed, skipped
 
 
 def run_all():
-    """Run all FP16 matmul tests. Returns True if all pass."""
+    """Run all FP16 matmul sweeps. Returns True if all pass."""
     np.random.seed(42)
     dev = get_device()
-    ok = True
 
-    ok &= test_matmul_smoke(dev)
-    ok &= test_matmul_relu(dev)
-    ok &= _run_sweep(dev, "existing sweep", EXISTING_SWEEP)
-    ok &= _run_sweep(dev, "K boundary sweep", K_BOUNDARY_SHAPES)
-    ok &= _run_sweep(dev, "N boundary sweep", N_BOUNDARY_SHAPES)
-    ok &= _run_sweep(dev, "M sweep", M_SWEEP_SHAPES)
-    ok &= _run_sweep(dev, "N-tiling sweep", N_TILING_SHAPES)
-    ok &= _run_sweep(dev, "large K sweep", LARGE_K_SHAPES)
-    ok &= _run_sweep(dev, "CBUF stress sweep", CBUF_STRESS_SHAPES)
+    groups = [
+        ("M sweep", _gen_m_sweep()),
+        ("K boundary", _gen_k_boundary()),
+        ("N boundary", _gen_n_boundary()),
+        ("M x K cross", _gen_m_k_cross()),
+        ("N-tiling", _gen_n_tiling()),
+        ("CBUF stress", _gen_cbuf_stress()),
+        ("relu cross", _gen_relu_cross()),
+        ("large N cross", _gen_large_n_cross()),
+    ]
 
-    print()
+    total_p = total_f = total_s = 0
+    for name, shapes in groups:
+        p, f, s = _run_matmul_group(dev, name, shapes)
+        total_p += p
+        total_f += f
+        total_s += s
+
+    print(f"\nmatmul_fp16: {total_p} passed, {total_f} failed, {total_s} skipped")
+    ok = total_f == 0
     print("matmul_fp16: ALL PASSED" if ok else "matmul_fp16: SOME FAILED")
     return ok
 

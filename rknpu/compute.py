@@ -1295,8 +1295,10 @@ def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
         gen_conv_fp16_mode6(
             ops, M, K_eff_aligned, N,
             input_buf.dma_addr,
+            weights_buf.dma_addr,
             output_buf.dma_addr,
-            kH, kW, stride_h, H_out, W_out
+            kH, kW, stride_h, H_out, W_out,
+            H_in=H, W_in=W,
         )
 
         # Fill task (mode6 uses DPU_RDMA, needs special task setup)
