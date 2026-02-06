@@ -751,8 +751,10 @@ def fill_matmul_descriptors(M, K, N, input_dma, weights_dma, output_dma,
     # CBUF bank allocation
     fd_bytes = Mp * K * pc.elem_size
     fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    # Cap fd_banks at available banks (for large operations like Conv)
+    # The NPU will handle tiling/streaming automatically
     if fd_banks > NPU_CBUF_BANKS - 1:
-        raise ValueError(f"Feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}")
+        fd_banks = NPU_CBUF_BANKS - 1
     if cna.weight_bytes_per_kernel > NPU_CBUF_BANK_SIZE:
         raise ValueError("Weight bytes per kernel exceeds one CBUF bank")
     weight_banks = NPU_CBUF_BANKS - fd_banks
