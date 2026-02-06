@@ -1481,6 +1481,13 @@ _EW_OP_TABLE = {
         'out_cvt_scale':    0x00010001,
         'rdma_5034':        0x40000008,
     },
+    'sub': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format':      0x48000002,
+        'ew_cfg':           0x108402C0,     # bits[19:16]=4 = Sub
+        'out_cvt_scale':    0x00010001,
+        'rdma_5034':        0x40000008,
+    },
 }
 
 
@@ -1492,7 +1499,7 @@ def gen_ew_op(ops, op, cube_w, cube_h, cube_c,
     ----------
     ops : numpy uint64 array of length REGCMD_COUNT_EW
     op : str
-        ``'add'`` or ``'mul'``.
+        ``'add'``, ``'sub'``, or ``'mul'``.
     cube_w, cube_h, cube_c : int
         0-based cube dimensions (value-1).  E.g. width=C means cube_w=C-1.
     src_a_dma, src_b_dma, dst_dma : int
@@ -1501,7 +1508,7 @@ def gen_ew_op(ops, op, cube_w, cube_h, cube_c,
         Bytes between channel surfaces.
     """
     if op not in _EW_OP_TABLE:
-        raise ValueError(f"Unknown op '{op}', expected 'add' or 'mul'")
+        raise ValueError(f"Unknown op '{op}', expected one of {list(_EW_OP_TABLE)}")
     cfg = _EW_OP_TABLE[op]
 
     i = 0
@@ -1880,9 +1887,12 @@ def gen_lut_upload(ops, le_table, lo_table, dummy_dma=0):
 def gen_lut_execute(ops, cube_w, cube_h, cube_c,
                     src_dma, dst_dma, surf_stride,
                     bn_mul_cfg=0x6D4C0000,
+                    ew_cfg=0x00000302,
                     out_cvt_offset=0x00000001,
                     out_cvt_scale=0x00010001,
                     out_cvt_shift=0x0000F000,
+                    lut_le_slope_scale=0,
+                    lut_le_slope_shift=0,
                     lut_lo_slope_scale=0,
                     lut_lo_slope_shift=0):
     """Generate 73 register commands for DPU+DPU_RDMA LUT activation.
@@ -1905,9 +1915,13 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
         Bytes between channel surfaces.
     bn_mul_cfg : int
         BN pre-scaling config. Default 0x6D4C0000 for tanh.
-        Use 0x69120000 for sigmoid (matches gen_matmul_fp16 sigmoid path).
+        Use 0x69120000 for sigmoid.
+    ew_cfg : int
+        EW config. Default 0x302 for tanh. Use 0x300 for sigmoid.
     out_cvt_offset, out_cvt_scale, out_cvt_shift : int
         Output conversion parameters. Defaults work for both tanh and sigmoid.
+    lut_le_slope_scale, lut_le_slope_shift : int
+        LE slope parameters. Default 0 for tanh. Sigmoid uses 0x5A43/0x16.
     lut_lo_slope_scale, lut_lo_slope_shift : int
         LO slope parameters. Default 0 works for both tanh and sigmoid.
     """
@@ -1956,7 +1970,8 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     # EW -- LUT mode active
     # ew_cfg=0x302: ew_bypass=0, ew_op_bypass=1, ew_lut_bypass=0,
     #               ew_op_cvt_bypass=1, ew_relu_bypass=1
-    ops[i] = npuop(OP_REG_DPU, 0x00000302, DPU_EW_CFG); i += 1
+    # Sigmoid uses 0x300 (bit 1 differs from tanh's 0x302).
+    ops[i] = npuop(OP_REG_DPU, ew_cfg, DPU_EW_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET); i += 1
     ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
@@ -1983,8 +1998,8 @@ def gen_lut_execute(ops, cube_w, cube_h, cube_c,
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_END); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LO_START); i += 1
     ops[i] = npuop(OP_REG_DPU, 0x00004000, DPU_LUT_LO_END); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_SLOPE_SCALE); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_SLOPE_SHIFT); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_le_slope_scale, DPU_LUT_LE_SLOPE_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_le_slope_shift, DPU_LUT_LE_SLOPE_SHIFT); i += 1
     ops[i] = npuop(OP_REG_DPU, lut_lo_slope_scale, DPU_LUT_LO_SLOPE_SCALE); i += 1
     ops[i] = npuop(OP_REG_DPU, lut_lo_slope_shift, DPU_LUT_LO_SLOPE_SHIFT); i += 1
 

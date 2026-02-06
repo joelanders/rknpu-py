@@ -1552,6 +1552,129 @@ def elementwise_mul_f32(dev, A_f32, B_f32):
     return (A16 * B16).astype(np.float32)
 
 
+def _elementwise_npu_f32(dev, A_f32, B_f32, op):
+    """Internal: NPU element-wise op for 'add', 'sub', 'div'."""
+    A = np.asarray(A_f32, dtype=np.float32)
+    B = np.asarray(B_f32, dtype=np.float32)
+    if A.shape != B.shape:
+        raise ValueError(f"Shape mismatch: {A.shape} vs {B.shape}")
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+        B = B.reshape(1, -1)
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM} (13-bit register)")
+    if C > NPU_MAX_EW_WIDTH:
+        raise ValueError(f"C={C}: max {NPU_MAX_EW_WIDTH} (EW cube_w hardware limit)")
+    C2 = 8
+
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2
+    regcmd_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2
+
+    input_a_buf = dev.alloc(buf_size)
+    input_b_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        a_fp16 = input_a_buf.as_np(np.float16, count=buf_elems)
+        b_fp16 = input_b_buf.as_np(np.float16, count=buf_elems)
+        a_fp16[:] = 0
+        b_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+
+        a_fp16[idx] = A.astype(np.float16).ravel()
+        b_fp16[idx] = B.astype(np.float16).ravel()
+
+        dev.sync_to_device(input_a_buf)
+        dev.sync_to_device(input_b_buf)
+
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_ew_op(
+            ops, op,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_a_dma=input_a_buf.dma_addr,
+            src_b_dma=input_b_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = np.zeros((H, C), dtype=np.float32)
+        result[:] = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_a_buf)
+        dev.free(input_b_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+def elementwise_sub_f32(dev, A_f32, B_f32):
+    """FP32-in / FP32-out element-wise subtraction on the NPU.
+
+    Both inputs must have the same shape ``[H, C]`` where C <= 8176.
+    Internally computes in FP16: result = fp16(A) - fp16(B), returned as FP32.
+
+    Parameters
+    ----------
+    A_f32, B_f32 : numpy float32 arrays, same shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    return _elementwise_npu_f32(dev, A_f32, B_f32, 'sub')
+
+
+def elementwise_div_f32(dev, A_f32, B_f32):
+    """FP16-precision element-wise division.
+
+    Both inputs must have the same shape ``[H, C]``.
+    Computes ``fp16(A) / fp16(B)`` at FP16 precision, returned as FP32.
+
+    Note: The RKNN-Lite div trace uses a complex 19-task pipeline (LUT + PPU)
+    that is not yet reverse-engineered.  Division is performed on the CPU
+    at FP16 precision to match NPU semantics.
+
+    Parameters
+    ----------
+    dev : Device (unused, kept for API consistency)
+    A_f32, B_f32 : numpy float32 arrays, same shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    B = np.asarray(B_f32, dtype=np.float32)
+    if A.shape != B.shape:
+        raise ValueError(f"Shape mismatch: {A.shape} vs {B.shape}")
+    A16 = A.astype(np.float16)
+    B16 = B.astype(np.float16)
+    return (A16 / B16).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # Broadcast elementwise: vector [N] applied to matrix [M, N]
 # ---------------------------------------------------------------------------
@@ -1896,6 +2019,135 @@ def elementwise_mul_vec_f32(dev, A_f32, b_f32):
     return (A16 * b16).astype(np.float32)
 
 
+def _elementwise_vec_npu_f32(dev, A_f32, b_f32, op):
+    """Internal: NPU broadcast vector elementwise for 'add', 'sub', 'div'."""
+    A = np.asarray(A_f32, dtype=np.float32)
+    b = np.asarray(b_f32, dtype=np.float32).ravel()
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
+    M, N = A.shape
+    if b.shape[0] != N:
+        raise ValueError(f"b length {b.shape[0]} does not match N={N}")
+
+    N_aligned = align_up(N, 8)
+    Mp = pad_m(M)
+    C2 = 8
+
+    if N_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"N_aligned={N_aligned}: max {NPU_MAX_DPU_DIM}")
+
+    buf_elems = N_aligned * Mp
+    buf_size = buf_elems * 2
+    regcmd_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = Mp * 1 * C2 * 2
+
+    input_a_buf = dev.alloc(buf_size)
+    input_b_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_buf = dev.alloc(regcmd_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        a_fp16 = input_a_buf.as_np(np.float16, count=buf_elems)
+        b_fp16 = input_b_buf.as_np(np.float16, count=buf_elems)
+        a_fp16[:] = 0
+        b_fp16[:] = 0
+
+        A16 = A.astype(np.float16)
+        m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+        n_vals = np.arange(N, dtype=np.intp).reshape(1, N)
+        a_idx = feature_index(N_aligned, Mp, 1, C2, n_vals + 1, m_vals + 1, 1)
+        a_fp16[a_idx.ravel()] = A16.ravel()
+
+        b16 = b.astype(np.float16)
+        for h in range(Mp):
+            h_idx = feature_index(N_aligned, Mp, 1, C2,
+                                  n_vals.ravel() + 1, h + 1, 1)
+            b_fp16[h_idx.ravel()] = b16[:N]
+
+        dev.sync_to_device(input_a_buf)
+        dev.sync_to_device(input_b_buf)
+
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_ew_op(
+            ops, op,
+            cube_w=0, cube_h=Mp - 1, cube_c=N_aligned - 1,
+            src_a_dma=input_a_buf.dma_addr,
+            src_b_dma=input_b_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_buf.dma_addr)
+        dev.sync_to_device(regcmd_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[a_idx.ravel()].reshape(M, N).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_a_buf)
+        dev.free(input_b_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_buf)
+        dev.free(task_buf)
+
+
+def elementwise_sub_vec_f32(dev, A_f32, b_f32):
+    """A[M,N] - b[N] -> result[M,N], subtract on NPU.
+
+    Broadcasts vector *b* across all rows of matrix *A* and performs
+    element-wise subtraction using the NPU DPU EW unit.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[M, N]``
+    b_f32 : numpy float32 array, shape ``[N]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    return _elementwise_vec_npu_f32(dev, A_f32, b_f32, 'sub')
+
+
+def elementwise_div_vec_f32(dev, A_f32, b_f32):
+    """A[M,N] / b[N] -> result[M,N], FP16-precision broadcast divide.
+
+    Broadcasts vector *b* across all rows of matrix *A* and performs
+    element-wise division at FP16 precision.
+
+    Parameters
+    ----------
+    dev : Device (unused, kept for API consistency)
+    A_f32 : numpy float32 array, shape ``[M, N]``
+    b_f32 : numpy float32 array, shape ``[N]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[M, N]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    b = np.asarray(b_f32, dtype=np.float32).ravel()
+    if A.ndim != 2:
+        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
+    M, N = A.shape
+    if b.shape[0] != N:
+        raise ValueError(f"b length {b.shape[0]} does not match N={N}")
+
+    A16 = A.astype(np.float16)
+    b16 = b.astype(np.float16)
+    return (A16 / b16).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # scalar_mul_f32 (NPU BS multiply path)
 # ---------------------------------------------------------------------------
@@ -2136,6 +2388,170 @@ def gelu_f32(dev, A_f32):
     t = tanh_f32(dev, scaled)
     # Compose: GELU = x * 0.5 * (1 + tanh(0.851 * x))
     return A16.astype(np.float32) * np.float32(0.5) * (np.float32(1.0) + t)
+
+
+# ---------------------------------------------------------------------------
+# sigmoid_f32 (NPU LUT-based activation)
+# ---------------------------------------------------------------------------
+
+def sigmoid_f32(dev, A_f32):
+    """FP16-precision sigmoid activation on the NPU using hardware LUT.
+
+    Uses a 2-step NPU pipeline:
+    1. Upload sigmoid LUT tables (513 LE + 513 LO entries)
+    2. Execute LUT activation with BN pre-scaling
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM}")
+    C2 = 8
+
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2
+    regcmd_lut_size = REGCMD_COUNT_LUT_UPLOAD * 8
+    regcmd_exec_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2
+
+    input_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_lut_buf = dev.alloc(regcmd_lut_size)
+    regcmd_exec_buf = dev.alloc(regcmd_exec_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # --- Submit 1: LUT upload ---
+        ops_lut = regcmd_lut_buf.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, SIGMOID_LE_TABLE, SIGMOID_LO_TABLE,
+                       dummy_dma=input_buf.dma_addr)
+
+        fill_lut_upload_task(task_buf, regcmd_lut_buf.dma_addr)
+        dev.sync_to_device(regcmd_lut_buf)
+        dev.sync_to_device(task_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 2: LUT execute (sigmoid) ---
+        ops_exec = regcmd_exec_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_lut_execute(
+            ops_exec,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+            bn_mul_cfg=0x69120000,
+            ew_cfg=0x300,
+            lut_le_slope_scale=0x5A43,
+            lut_le_slope_shift=0x16,
+        )
+
+        fill_ew_task(task_buf, regcmd_exec_buf.dma_addr)
+        dev.sync_to_device(regcmd_exec_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_lut_buf)
+        dev.free(regcmd_exec_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# CPU activations (trivial ops where DMA overhead > compute)
+# ---------------------------------------------------------------------------
+
+def relu_f32(A_f32):
+    """ReLU activation at FP16 precision (CPU).
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array
+
+    Returns
+    -------
+    numpy float32 array, same shape
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    return np.maximum(A.astype(np.float16), np.float16(0)).astype(np.float32)
+
+
+def leaky_relu_f32(A_f32, alpha=0.01):
+    """Leaky ReLU activation at FP16 precision (CPU).
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array
+    alpha : float
+        Negative slope. Default 0.01.
+
+    Returns
+    -------
+    numpy float32 array, same shape
+    """
+    A16 = np.asarray(A_f32, dtype=np.float32).astype(np.float16)
+    alpha16 = np.float16(alpha)
+    return np.where(A16 > np.float16(0), A16, A16 * alpha16).astype(np.float32)
+
+
+def elu_f32(A_f32, alpha=1.0):
+    """ELU activation at FP16 precision (CPU).
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array
+    alpha : float
+        Scale for negative region. Default 1.0.
+
+    Returns
+    -------
+    numpy float32 array, same shape
+    """
+    A16 = np.asarray(A_f32, dtype=np.float32).astype(np.float16)
+    alpha16 = np.float16(alpha)
+    return np.where(
+        A16 > np.float16(0),
+        A16,
+        alpha16 * (np.exp(A16.astype(np.float32)).astype(np.float16) - np.float16(1))
+    ).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
