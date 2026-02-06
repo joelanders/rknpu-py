@@ -1183,7 +1183,7 @@ def gen_conv_int8(ops, M, K, N, input_dma, weights_dma, output_dma,
 
 def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
                         kH, kW, stride, H_out, W_out, H_in=32, W_in=32,
-                        fp16_output=False, relu=False):
+                        rdma_dma=None, fp16_output=False, relu=False):
     """Generate register commands for FP16 conv using RKNN's mode 6.
 
     Mode 6 is the direct spatial convolution path used by RKNN.  Register
@@ -1247,8 +1247,8 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     ops[32] = npuop(0x0201, 0x00000008, 0x1088)
     ops[33] = npuop(0x0201, 0x00000000, 0x1100)           # DCOMP_CTRL repeat
     ops[34] = npuop(0x0201, 0x00000000, 0x1104)           # DCOMP_REGNUM repeat
-    ops[35] = npuop(0x0201, 0x00000000, 0x1110)
-    ops[36] = npuop(0x0201, weights_dma & 0xFFFFFFFF, 0x1140)  # WEIGHT_ADDR
+    ops[35] = npuop(0x0201, weights_dma & 0xFFFFFFFF, 0x1110)  # WEIGHT_ADDR (same reg as mode 0)
+    ops[36] = npuop(0x0201, 0x00000000, 0x1140)
     ops[37] = npuop(0x0201, 0x00000000, 0x1144)
     ops[38] = npuop(0x0201, 0x00000000, 0x1148)
     ops[39] = npuop(0x0201, 0x00000000, 0x114c)
@@ -1278,7 +1278,7 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     ops[59] = npuop(0x1001, 0x000001e4, 0x400c)
     ops[60] = npuop(0x1001, 0x48000002, 0x4010)
     ops[61] = npuop(0x1001, 0x00000000, 0x4014)
-    ops[62] = npuop(0x1001, 0x00000000, 0x4020)
+    ops[62] = npuop(0x1001, output_dma & 0xFFFFFFFF, 0x4020)  # DPU_DST_BASE_ADD
     ops[63] = npuop(0x1001, M_padded * 16, 0x4024)         # DPU output stride
     ops[64] = npuop(0x1001, W_out - 1, 0x4030)             # COL_O_THD
     ops[65] = npuop(0x1001, H_out - 1, 0x4034)             # ROW_O_THD
@@ -1301,7 +1301,7 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     ops[82] = npuop(0x1001, 0x00000001, 0x4078)
     ops[83] = npuop(0x1001, 0x00000000, 0x407c)
     ops[84] = npuop(0x1001, 0x00000000, 0x4080)
-    ops[85] = npuop(0x1001, output_dma & 0xFFFFFFFF, 0x4084)  # OUTPUT_ADDR
+    ops[85] = npuop(0x1001, 0x00010001, 0x4084)               # DPU_OUT_CVT_SCALE: fp32tofp16_en=1, scale=1
     ops[86] = npuop(0x1001, 0x00000000, 0x4088)
     ops[87] = npuop(0x1001, 0x00000000, 0x4090)
     ops[88] = npuop(0x1001, 0x00000000, 0x4094)
@@ -1332,9 +1332,12 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     ops[111] = npuop(0x2001, N_aligned - 1, 0x5014)
     ops[112] = npuop(0x2001, 0x00000000, 0x5018)
     ops[113] = npuop(0x2001, 0x00000002, 0x501c)
-    ops[114] = npuop(0x2001, 0x00000000, 0x5020)
-    ops[115] = npuop(0x2001, 0x00000000, 0x5028)
-    ops[116] = npuop(0x2001, 0x00000000, 0x502c)
+    # DPU_RDMA source address + strides — RKNN patches these at runtime.
+    # Without a valid DMA address here the pipeline hangs.
+    _rdma = (rdma_dma if rdma_dma is not None else output_dma) & 0xFFFFFFFF
+    ops[114] = npuop(0x2001, _rdma, 0x5020)
+    ops[115] = npuop(0x2001, M_padded * 16, 0x5028)    # line stride (match DPU output)
+    ops[116] = npuop(0x2001, M_padded * 16, 0x502c)    # surf stride
     ops[117] = npuop(0x2001, 0x00000001, 0x5034)
     ops[118] = npuop(0x2001, 0x00000000, 0x5038)
     ops[119] = npuop(0x2001, 0x00000000, 0x5040)

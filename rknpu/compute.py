@@ -1072,6 +1072,60 @@ def prepare_conv2d_weights_fp16(dev, src_fp32, C_in, kH, kW, N):
 
 
 # ---------------------------------------------------------------------------
+# Mode 6 weight packing — compact [kpos, N, C_aligned8] layout
+# ---------------------------------------------------------------------------
+
+def conv2d_weight_buffer_size_mode6_fp16(C_in, kH, kW, N):
+    """Buffer size for mode 6 conv2d weights in bytes."""
+    C_aligned = align_up(C_in, 8)   # mode 6 aligns C to C2=8
+    N_aligned = align_up(N, 16)
+    return kH * kW * N_aligned * C_aligned * 2
+
+
+def pack_conv2d_weights_mode6_fp16(dst_buf, src_fp16, C_in, kH, kW, N):
+    """Pack FP16 conv2d weights ``[N, C_in, kH, kW]`` into mode 6 layout.
+
+    Mode 6 layout: ``[kpos, N_aligned, C_aligned8]`` where
+    ``kpos = kh * kW + kw`` and ``C_aligned8 = align_up(C_in, 8)``.
+    """
+    C_aligned = align_up(C_in, 8)
+    N_aligned = align_up(N, 16)
+    total = kH * kW * N_aligned * C_aligned
+
+    dst = dst_buf.as_np(np.float16, count=total)
+    dst[:] = 0
+
+    src = np.asarray(src_fp16, dtype=np.float16).reshape(N, C_in, kH, kW)
+
+    for kh in range(kH):
+        for kw_idx in range(kW):
+            kpos = kh * kW + kw_idx
+            for n in range(N):
+                for c in range(C_in):
+                    idx = kpos * N_aligned * C_aligned + n * C_aligned + c
+                    dst[idx] = src[n, c, kh, kw_idx]
+
+
+def prepare_conv2d_weights_mode6_fp16(dev, src_fp32, C_in, kH, kW, N):
+    """Convert FP32 conv2d weights to FP16 mode 6 layout and DMA-alloc.
+
+    Parameters
+    ----------
+    src_fp32 : numpy float32 array, shape ``[N, C_in, kH, kW]``
+
+    Returns
+    -------
+    Buffer
+    """
+    src_fp16 = np.asarray(src_fp32, dtype=np.float32).astype(np.float16)
+    buf_size = conv2d_weight_buffer_size_mode6_fp16(C_in, kH, kW, N)
+    buf = dev.alloc(buf_size)
+    pack_conv2d_weights_mode6_fp16(buf, src_fp16, C_in, kH, kW, N)
+    dev.sync_to_device(buf)
+    return buf
+
+
+# ---------------------------------------------------------------------------
 # conv2d_f32
 # ---------------------------------------------------------------------------
 
@@ -1205,24 +1259,27 @@ def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
                    kH, kW, stride_h, stride_w, pad_h, pad_w, bias=None):
     """FP32-in / FP32-out conv2d using RKNN's mode 6 (direct spatial convolution).
 
-    This matches RKNN's mode 6 encoding discovered through runtime tracing.
-    Produces bit-exact results with RKNN toolkit.
+    Mode 6 tells the CNA to read spatial input in ``[C/8, H, W, 8]`` layout
+    and perform convolution internally (no software im2col needed).
+
+    Weight buffer must be prepared with :func:`prepare_conv2d_weights_mode6_fp16`
+    (compact ``[kpos, N, C_aligned8]`` layout), NOT the mode 0 tiled layout.
 
     Parameters
     ----------
     input_f32 : numpy float32 array, shape ``[H, W, C]``
     weights_buf : Buffer
-        Prepared weight buffer from prepare_conv2d_weights_fp16
+        Prepared weight buffer from :func:`prepare_conv2d_weights_mode6_fp16`.
     N : int
-        Number of output channels
+        Number of output channels.
     kH, kW : int
-        Kernel size
+        Kernel size.
     stride_h, stride_w : int
-        Stride
+        Stride (stride_h == stride_w required).
     pad_h, pad_w : int
-        Padding (not fully implemented in mode 6 yet)
+        Padding (not yet supported — must be 0).
     bias : numpy array or None
-        Bias to add, shape [N]
+        Bias to add, shape ``[N]``.
 
     Returns
     -------
@@ -1230,20 +1287,28 @@ def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
     """
     inp = np.asarray(input_f32, dtype=np.float32).reshape(H, W, C)
 
+    if pad_h != 0 or pad_w != 0:
+        raise ValueError("Mode 6 padding not yet supported (pad must be 0)")
+
     H_out = (H + 2 * pad_h - kH) // stride_h + 1
     W_out = (W + 2 * pad_w - kW) // stride_w + 1
     if H_out < 1 or W_out < 1:
         raise ValueError(f"Conv output dims must be >= 1, got H_out={H_out}, W_out={W_out}")
 
+    # Mode 6 uses C_aligned=32 in register formulas but C_aligned=8 for data
     C_aligned = align_up(C, 32)
     K_eff = C_aligned * kH * kW
     K_eff_aligned = align_up(K_eff, 32)
+    N_aligned = align_up(N, 16)
     M = H_out * W_out
+    M_padded = pad_m(M)
+    C2_in = 8   # FP16 input grouping
+    C2_out = 8  # FP16 output grouping (DPU outputs FP16 in mode 6)
 
-    # Allocate buffers
-    input_size = K_eff_aligned * M * 2  # FP16
-    output_size = align_up(N, 16) * M * 4  # FP32
-    regcmd_size = REGCMD_COUNT_MODE6 * 8  # mode 6 uses 130 registers
+    # Allocate buffers — spatial input, FP16 output
+    input_size = C_aligned * H * W * 2       # spatial [C/8, H, W, 8] in FP16
+    output_size = N_aligned * M_padded * 2   # [N/8, M_padded, 1, 8] in FP16
+    regcmd_size = REGCMD_COUNT_MODE6 * 8
     task_size = ctypes.sizeof(RknpuTask)
 
     input_buf = dev.alloc(input_size)
@@ -1252,44 +1317,20 @@ def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
     task_buf = dev.alloc(task_size, MEM_TASK)
 
     try:
-        # Prepare input (same as mode 0)
-        inp_fp16 = input_buf.as_np(np.float16, count=K_eff_aligned * M)
+        # Scatter input into spatial NPU layout [C/8, H, W, 8]
+        inp_fp16 = input_buf.as_np(np.float16, count=C_aligned * H * W)
         inp_fp16[:] = 0
-
-        is_1x1 = (kH == 1 and kW == 1 and stride_h == 1 and stride_w == 1 and pad_h == 0 and pad_w == 0)
-
-        if is_1x1:
-            for h in range(H):
-                for w in range(W):
-                    m = h * W + w
-                    for c in range(C):
-                        idx = feature_index(K_eff_aligned, M, 1, 8,
-                                            c + 1, m + 1, 1)
-                        inp_fp16[idx] = np.float16(inp[h, w, c])
-        else:
-            # Spatial conv: im2col
-            for ho in range(H_out):
-                for wo in range(W_out):
-                    m = ho * W_out + wo
-                    for kh in range(kH):
-                        for kw_idx in range(kW):
-                            hi = ho * stride_h + kh - pad_h
-                            wi = wo * stride_w + kw_idx - pad_w
-                            for c in range(C):
-                                val = np.float16(0)
-                                if 0 <= hi < H and 0 <= wi < W:
-                                    val = np.float16(inp[hi, wi, c])
-                                k = (kh * kW + kw_idx) * C_aligned + c
-                                idx = feature_index(K_eff_aligned, M, 1,
-                                                    8, k + 1, m + 1, 1)
-                                inp_fp16[idx] = val
+        for h in range(H):
+            for w in range(W):
+                for c in range(C):
+                    idx = feature_index(C_aligned, H, W, C2_in,
+                                        c + 1, h + 1, w + 1)
+                    inp_fp16[idx] = np.float16(inp[h, w, c])
 
         dev.sync_to_device(input_buf)
 
-        output = np.zeros((H_out, W_out, N), dtype=np.float32)
-
-        # Generate mode 6 RegCmds
-        ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
+        # Generate mode 6 register commands — write directly into DMA buffer
+        ops = regcmd_buf.as_np(np.uint64, count=REGCMD_COUNT_MODE6)
         from .regcmd import gen_conv_fp16_mode6
 
         gen_conv_fp16_mode6(
@@ -1301,28 +1342,28 @@ def conv2d_f32_mode6(dev, input_f32, H, W, C, weights_buf, N,
             H_in=H, W_in=W,
         )
 
-        # Fill task (mode6 uses DPU_RDMA, needs special task setup)
         fill_task_mode6(task_buf, regcmd_buf.dma_addr)
         dev.sync_to_device(regcmd_buf)
         dev.sync_to_device(task_buf)
-        output_buf.zero(N * M * 4)
+        output_buf.zero(output_size)
         dev.sync_to_device(output_buf)
 
-        # Submit
-        dev.submit(task_buf, 0x7)
+        # Submit to single core (mode 6 doesn't do N-tiling)
+        dev.submit(task_buf, 0x1)
 
+        # Gather FP16 output → FP32
         dev.sync_from_device(output_buf)
-        out = output_buf.as_np(np.float32, count=N * M)
+        out_fp16 = output_buf.as_np(np.float16, count=N_aligned * M_padded)
 
-        # Read output in feature layout
+        output = np.zeros((H_out, W_out, N), dtype=np.float32)
         for h in range(H_out):
             for w in range(W_out):
                 m = h * W_out + w
                 for n in range(N):
-                    idx = feature_index(N, M, 1, 4, n + 1, m + 1, 1)
-                    output[h, w, n] = out[idx]
+                    idx = feature_index(N_aligned, M_padded, 1, C2_out,
+                                        n + 1, m + 1, 1)
+                    output[h, w, n] = float(out_fp16[idx])
 
-        # Add bias if provided
         if bias is not None:
             output = output + bias.reshape(1, 1, -1)
 
