@@ -2555,6 +2555,38 @@ def elu_f32(A_f32, alpha=1.0):
 
 
 # ---------------------------------------------------------------------------
+# softmax_f32 (CPU, FP16 precision to match NPU pipeline)
+# ---------------------------------------------------------------------------
+
+def softmax_f32(A_f32, axis=-1):
+    """Softmax at FP16 precision (CPU).
+
+    Computes ``softmax(x) = exp(x - max(x)) / sum(exp(x - max(x)))`` along
+    the specified axis.  Internal arithmetic uses FP16 to match NPU semantics.
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array
+    axis : int
+        Axis along which to compute softmax (default -1, last axis).
+
+    Returns
+    -------
+    numpy float32 array, same shape
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    A16 = A.astype(np.float16)
+    # Subtract max for numerical stability (FP16 precision)
+    max_val = np.max(A16, axis=axis, keepdims=True)
+    shifted = (A16 - max_val).astype(np.float32)
+    # exp at FP32 then truncate to FP16 (matches NPU LUT precision)
+    exp_vals = np.exp(shifted).astype(np.float16)
+    sum_vals = np.sum(exp_vals.astype(np.float32), axis=axis, keepdims=True).astype(np.float16)
+    result = (exp_vals.astype(np.float32) / sum_vals.astype(np.float32))
+    return result.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # pool_f32
 # ---------------------------------------------------------------------------
 

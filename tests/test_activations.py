@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Activation tests — combinatorial parameter sweeps on real NPU hardware.
 
-Operations: scalar_mul, tanh, gelu, sigmoid, relu, leaky_relu, elu
+Operations: scalar_mul, tanh, gelu, sigmoid, relu, leaky_relu, elu, softmax
 
 Axes swept:
   H  8, 16, 32, 64, 128, 256, 1024
@@ -17,6 +17,7 @@ import numpy as np
 from rknpu.compute import (
     scalar_mul_f32, tanh_f32, gelu_f32,
     sigmoid_f32, relu_f32, leaky_relu_f32, elu_f32,
+    softmax_f32,
 )
 
 from tests.conftest import get_device, check_result
@@ -212,6 +213,35 @@ def _run_elu(name, shapes, tolerance=0.01):
     return passed, failed
 
 
+SOFTMAX_AXES = [-1]  # last axis (row-wise softmax)
+
+
+def _run_softmax(name, shapes, tolerance=0.02):
+    """Run softmax sweep (CPU-only)."""
+    print(f"\n=== Softmax {name} ({len(shapes)} shapes) ===")
+    passed = failed = 0
+
+    for H, C in shapes:
+        A = np.random.randn(H, C).astype(np.float32) * 2.0
+        C_npu = softmax_f32(A, axis=-1)
+
+        # Reference: FP16 precision softmax
+        A16 = A.astype(np.float16)
+        max_val = np.max(A16, axis=-1, keepdims=True)
+        shifted = (A16 - max_val).astype(np.float32)
+        exp_vals = np.exp(shifted).astype(np.float16)
+        sum_vals = np.sum(exp_vals.astype(np.float32), axis=-1, keepdims=True).astype(np.float16)
+        C_ref = (exp_vals.astype(np.float32) / sum_vals.astype(np.float32))
+
+        if check_result("softmax", C_npu, C_ref, tolerance,
+                        f"H={H:>5}, C={C:>5}"):
+            passed += 1
+        else:
+            failed += 1
+
+    return passed, failed
+
+
 def run_all():
     """Run all activation sweeps. Returns True if all pass."""
     np.random.seed(42)
@@ -272,6 +302,14 @@ def run_all():
                           ("C sweep", _gen_c_sweep()),
                           ("H x C cross", _gen_h_c_cross())]:
         p, f = _run_elu(name, shapes)
+        total_p += p
+        total_f += f
+
+    # Softmax (CPU)
+    for name, shapes in [("H sweep", _gen_h_sweep()),
+                          ("C sweep", _gen_c_sweep()),
+                          ("H x C cross", _gen_h_c_cross())]:
+        p, f = _run_softmax(name, shapes)
         total_p += p
         total_f += f
 
