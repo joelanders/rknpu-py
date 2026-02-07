@@ -2505,10 +2505,14 @@ def gelu_npu_f32(dev, A_f32):
 def silu_f32(dev, A_f32):
     """All-NPU SiLU (Swish) activation: x * sigmoid(x).
 
-    Three NPU submissions:
+    3-submit pipeline:
     1. Upload sigmoid LUT tables
-    2. Execute sigmoid LUT (identity pre-scale, unlike GELU's 1.702x)
-    3. Elementwise multiply: x * sigmoid(x)
+    2. Execute sigmoid LUT  (sigmoid_buf = sigmoid(x))
+    3. Elementwise multiply  (output_buf = x * sigmoid(x))
+
+    EW→EW PC chaining has a WDMA/RDMA race condition on shared
+    buffers (sporadic corruption on certain shapes), so we use
+    separate submits with implicit ioctl fences between them.
 
     Parameters
     ----------
@@ -2569,7 +2573,7 @@ def silu_f32(dev, A_f32):
         dev.sync_to_device(task_buf)
         dev.submit(task_buf, 0x1)
 
-        # --- Submit 2: sigmoid(x) via LUT (no pre-scale) ---
+        # --- Submit 2: sigmoid(x) via LUT ---
         ops_ew = regcmd_ew_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
         gen_lut_execute(
             ops_ew,
