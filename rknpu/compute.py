@@ -2496,6 +2496,113 @@ def sigmoid_f32(dev, A_f32):
 
 
 # ---------------------------------------------------------------------------
+# exp_f32 (NPU LUT-based)
+# ---------------------------------------------------------------------------
+
+def exp_f32(dev, A_f32):
+    """FP16-precision exp() on the NPU using hardware LUT.
+
+    Uses a 2-step NPU pipeline:
+    1. Upload exp LUT tables (513 LE + 513 LO entries)
+    2. Execute LUT activation with BN pre-scaling
+
+    Accurate for inputs in [-11, 0] (Q0.15 output range [0, 1]).
+    For inputs > 0, output saturates at ~1.0 (LUT limitation).
+    Primary use case: softmax where inputs are always <= 0 after max subtraction.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    from .lut_tables import EXP_LE_TABLE, EXP_LO_TABLE
+
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_DPU_DIM:
+        raise ValueError(f"C={C}: max {NPU_MAX_DPU_DIM}")
+    C2 = 8
+
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2
+    regcmd_lut_size = REGCMD_COUNT_LUT_UPLOAD * 8
+    regcmd_exec_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2
+
+    input_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_lut_buf = dev.alloc(regcmd_lut_size)
+    regcmd_exec_buf = dev.alloc(regcmd_exec_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # --- Submit 1: LUT upload ---
+        ops_lut = regcmd_lut_buf.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, EXP_LE_TABLE, EXP_LO_TABLE,
+                       dummy_dma=input_buf.dma_addr)
+
+        fill_lut_upload_task(task_buf, regcmd_lut_buf.dma_addr)
+        dev.sync_to_device(regcmd_lut_buf)
+        dev.sync_to_device(task_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 2: LUT execute (exp) ---
+        ops_exec = regcmd_exec_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_lut_execute(
+            ops_exec,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+            bn_mul_cfg=0x65D10000,
+            ew_cfg=0x300,
+        )
+
+        fill_ew_task(task_buf, regcmd_exec_buf.dma_addr)
+        dev.sync_to_device(regcmd_exec_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_lut_buf)
+        dev.free(regcmd_exec_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
 # CPU activations (trivial ops where DMA overhead > compute)
 # ---------------------------------------------------------------------------
 
@@ -2583,6 +2690,50 @@ def softmax_f32(A_f32, axis=-1):
     exp_vals = np.exp(shifted).astype(np.float16)
     sum_vals = np.sum(exp_vals.astype(np.float32), axis=axis, keepdims=True).astype(np.float16)
     result = (exp_vals.astype(np.float32) / sum_vals.astype(np.float32))
+    return result.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# softmax_npu_f32 (hybrid: CPU max/sub + NPU exp + CPU sum/div)
+# ---------------------------------------------------------------------------
+
+def softmax_npu_f32(dev, A_f32, axis=-1):
+    """Softmax using NPU hardware exp() LUT.
+
+    Computes ``softmax(x) = exp(x - max(x)) / sum(exp(x - max(x)))`` along
+    the specified axis.  The exp() step runs on the NPU via hardware LUT;
+    max, subtract, sum, and divide are done on the CPU.
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, 2-D ``[H, C]``
+        Softmax is computed along *axis* (default: last axis).
+    axis : int
+        Axis along which to compute softmax (default -1, last axis).
+
+    Returns
+    -------
+    numpy float32 array, same shape
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+
+    A16 = A.astype(np.float16)
+    # CPU: subtract max for numerical stability (FP16 precision)
+    max_val = np.max(A16, axis=axis, keepdims=True)
+    shifted = (A16 - max_val).astype(np.float32)
+
+    # NPU: exp via hardware LUT (accurate for inputs <= 0)
+    exp_vals = exp_f32(dev, shifted)
+
+    # CPU: normalize
+    exp_vals_f16 = exp_vals.astype(np.float16)
+    sum_vals = np.sum(exp_vals_f16.astype(np.float32), axis=axis, keepdims=True).astype(np.float16)
+    result = exp_vals_f16.astype(np.float32) / sum_vals.astype(np.float32)
     return result.astype(np.float32)
 
 

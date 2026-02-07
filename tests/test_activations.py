@@ -16,8 +16,8 @@ import itertools
 import numpy as np
 from rknpu.compute import (
     scalar_mul_f32, tanh_f32, gelu_f32,
-    sigmoid_f32, relu_f32, leaky_relu_f32, elu_f32,
-    softmax_f32,
+    sigmoid_f32, exp_f32, relu_f32, leaky_relu_f32, elu_f32,
+    softmax_f32, softmax_npu_f32,
 )
 
 from tests.conftest import get_device, check_result
@@ -213,6 +213,53 @@ def _run_elu(name, shapes, tolerance=0.01):
     return passed, failed
 
 
+def _run_exp(dev, name, shapes, tolerance=0.05):
+    """Run exp sweep (NPU LUT-based, accurate for x <= 0)."""
+    print(f"\n=== Exp {name} ({len(shapes)} shapes) ===")
+    passed = failed = 0
+
+    for H, C in shapes:
+        A = -np.abs(np.random.randn(H, C).astype(np.float32)) * 3.0  # x <= 0
+        C_npu = exp_f32(dev, A)
+
+        A16 = A.astype(np.float16).astype(np.float32)
+        C_ref = np.exp(A16).astype(np.float16).astype(np.float32)
+
+        if check_result("exp", C_npu, C_ref, tolerance,
+                        f"H={H:>5}, C={C:>5}"):
+            passed += 1
+        else:
+            failed += 1
+
+    return passed, failed
+
+
+def _run_softmax_npu(dev, name, shapes, tolerance=0.05):
+    """Run softmax_npu sweep (hybrid NPU/CPU)."""
+    print(f"\n=== Softmax NPU {name} ({len(shapes)} shapes) ===")
+    passed = failed = 0
+
+    for H, C in shapes:
+        A = np.random.randn(H, C).astype(np.float32) * 2.0
+        C_npu = softmax_npu_f32(dev, A, axis=-1)
+
+        # Reference: FP16 precision softmax
+        A16 = A.astype(np.float16)
+        max_val = np.max(A16, axis=-1, keepdims=True)
+        shifted = (A16 - max_val).astype(np.float32)
+        exp_vals = np.exp(shifted).astype(np.float16)
+        sum_vals = np.sum(exp_vals.astype(np.float32), axis=-1, keepdims=True).astype(np.float16)
+        C_ref = (exp_vals.astype(np.float32) / sum_vals.astype(np.float32))
+
+        if check_result("softmax_npu", C_npu, C_ref, tolerance,
+                        f"H={H:>5}, C={C:>5}"):
+            passed += 1
+        else:
+            failed += 1
+
+    return passed, failed
+
+
 SOFTMAX_AXES = [-1]  # last axis (row-wise softmax)
 
 
@@ -305,11 +352,27 @@ def run_all():
         total_p += p
         total_f += f
 
+    # Exp (NPU)
+    for name, shapes in [("H sweep", _gen_h_sweep()),
+                          ("C sweep", _gen_c_sweep()),
+                          ("H x C cross", _gen_h_c_cross())]:
+        p, f = _run_exp(dev, name, shapes)
+        total_p += p
+        total_f += f
+
     # Softmax (CPU)
     for name, shapes in [("H sweep", _gen_h_sweep()),
                           ("C sweep", _gen_c_sweep()),
                           ("H x C cross", _gen_h_c_cross())]:
         p, f = _run_softmax(name, shapes)
+        total_p += p
+        total_f += f
+
+    # Softmax NPU (hybrid)
+    for name, shapes in [("H sweep", _gen_h_sweep()),
+                          ("C sweep", _gen_c_sweep()),
+                          ("H x C cross", _gen_h_c_cross())]:
+        p, f = _run_softmax_npu(dev, name, shapes)
         total_p += p
         total_f += f
 
