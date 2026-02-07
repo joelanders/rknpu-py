@@ -1525,35 +1525,25 @@ def elementwise_add_f32(dev, A_f32, B_f32):
 # ---------------------------------------------------------------------------
 
 def elementwise_mul_f32(dev, A_f32, B_f32):
-    """FP16-precision element-wise multiplication.
+    """FP16-precision element-wise multiplication on the NPU.
 
-    Both inputs must have the same shape ``[H, C]``.
-    Computes ``fp16(A) * fp16(B)`` at FP16 precision, returned as FP32.
-
-    Note: The RK3588 NPU EW unit only supports element-wise addition via the
-    DPU_RDMA two-operand path.  Element-wise multiply is performed on the CPU
-    at FP16 precision to match NPU semantics.
+    Both inputs must have the same shape ``[H, C]`` where C <= 8176.
+    Internally computes in FP16: result = fp16(A) * fp16(B), returned as FP32.
 
     Parameters
     ----------
-    dev : Device (unused, kept for API consistency)
+    dev : Device
     A_f32, B_f32 : numpy float32 arrays, same shape ``[H, C]``
 
     Returns
     -------
     numpy float32 array, shape ``[H, C]``
     """
-    A = np.asarray(A_f32, dtype=np.float32)
-    B = np.asarray(B_f32, dtype=np.float32)
-    if A.shape != B.shape:
-        raise ValueError(f"Shape mismatch: {A.shape} vs {B.shape}")
-    A16 = A.astype(np.float16)
-    B16 = B.astype(np.float16)
-    return (A16 * B16).astype(np.float32)
+    return _elementwise_npu_f32(dev, A_f32, B_f32, 'mul')
 
 
 def _elementwise_npu_f32(dev, A_f32, B_f32, op):
-    """Internal: NPU element-wise op for 'add', 'sub', 'div'."""
+    """Internal: NPU element-wise op for 'add', 'sub', 'mul', 'div'."""
     A = np.asarray(A_f32, dtype=np.float32)
     B = np.asarray(B_f32, dtype=np.float32)
     if A.shape != B.shape:
@@ -1991,14 +1981,14 @@ def linear_npu_f32(dev, A, weights_buf, bias, N, core_mask=0x7, relu=False):
 
 
 def elementwise_mul_vec_f32(dev, A_f32, b_f32):
-    """A[M,N] * b[N] -> result[M,N], FP16-precision broadcast multiply.
+    """A[M,N] * b[N] -> result[M,N], broadcast multiply on NPU.
 
     Broadcasts vector *b* across all rows of matrix *A* and performs
-    element-wise multiplication at FP16 precision.
+    element-wise multiplication using the NPU DPU EW unit.
 
     Parameters
     ----------
-    dev : Device (unused, kept for API consistency)
+    dev : Device
     A_f32 : numpy float32 array, shape ``[M, N]``
     b_f32 : numpy float32 array, shape ``[N]``
 
@@ -2006,21 +1996,11 @@ def elementwise_mul_vec_f32(dev, A_f32, b_f32):
     -------
     numpy float32 array, shape ``[M, N]``
     """
-    A = np.asarray(A_f32, dtype=np.float32)
-    b = np.asarray(b_f32, dtype=np.float32).ravel()
-    if A.ndim != 2:
-        raise ValueError(f"A must be 2-D, got ndim={A.ndim}")
-    M, N = A.shape
-    if b.shape[0] != N:
-        raise ValueError(f"b length {b.shape[0]} does not match N={N}")
-
-    A16 = A.astype(np.float16)
-    b16 = b.astype(np.float16)
-    return (A16 * b16).astype(np.float32)
+    return _elementwise_vec_npu_f32(dev, A_f32, b_f32, 'mul')
 
 
 def _elementwise_vec_npu_f32(dev, A_f32, b_f32, op):
-    """Internal: NPU broadcast vector elementwise for 'add', 'sub', 'div'."""
+    """Internal: NPU broadcast vector elementwise for 'add', 'sub', 'mul', 'div'."""
     A = np.asarray(A_f32, dtype=np.float32)
     b = np.asarray(b_f32, dtype=np.float32).ravel()
     if A.ndim != 2:
