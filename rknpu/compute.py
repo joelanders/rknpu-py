@@ -2499,6 +2499,129 @@ def gelu_npu_f32(dev, A_f32):
 
 
 # ---------------------------------------------------------------------------
+# silu_f32 (NPU: x * sigmoid(x), aka Swish)
+# ---------------------------------------------------------------------------
+
+def silu_f32(dev, A_f32):
+    """All-NPU SiLU (Swish) activation: x * sigmoid(x).
+
+    Three NPU submissions:
+    1. Upload sigmoid LUT tables
+    2. Execute sigmoid LUT (identity pre-scale, unlike GELU's 1.702x)
+    3. Elementwise multiply: x * sigmoid(x)
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_EW_WIDTH:
+        raise ValueError(f"C={C}: max {NPU_MAX_EW_WIDTH}")
+    C2 = 8
+
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2
+    regcmd_lut_size = REGCMD_COUNT_LUT_UPLOAD * 8
+    regcmd_ew_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2
+
+    input_buf = dev.alloc(buf_size)
+    sigmoid_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_lut_buf = dev.alloc(regcmd_lut_size)
+    regcmd_ew_buf = dev.alloc(regcmd_ew_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # --- Submit 1: LUT upload (sigmoid tables) ---
+        ops_lut = regcmd_lut_buf.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, SIGMOID_LE_TABLE, SIGMOID_LO_TABLE,
+                       dummy_dma=input_buf.dma_addr)
+
+        fill_lut_upload_task(task_buf, regcmd_lut_buf.dma_addr)
+        dev.sync_to_device(regcmd_lut_buf)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 2: sigmoid(x) via LUT (no pre-scale) ---
+        ops_ew = regcmd_ew_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_lut_execute(
+            ops_ew,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=sigmoid_buf.dma_addr,
+            surf_stride=surf_stride,
+            bn_mul_cfg=0x69120000,
+            ew_cfg=0x300,
+            lut_le_slope_scale=0x5A43,
+            lut_le_slope_shift=0x16,
+        )
+
+        fill_ew_task(task_buf, regcmd_ew_buf.dma_addr)
+        dev.sync_to_device(regcmd_ew_buf)
+        dev.sync_to_device(task_buf)
+        sigmoid_buf.zero(buf_size)
+        dev.sync_to_device(sigmoid_buf)
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 3: x * sigmoid(x) ---
+        gen_ew_op(
+            ops_ew, 'mul',
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_a_dma=input_buf.dma_addr,
+            src_b_dma=sigmoid_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_ew_buf.dma_addr)
+        dev.sync_to_device(regcmd_ew_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(sigmoid_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_lut_buf)
+        dev.free(regcmd_ew_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
 # sigmoid_f32 (NPU LUT-based activation)
 # ---------------------------------------------------------------------------
 
@@ -3004,3 +3127,88 @@ def pool_f32(dev, input_f32, H, W, C, kH, kW, stride_h, stride_w,
         dev.free(output_buf)
         dev.free(regcmd_buf)
         dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
+# sdpa_f32 — Scaled Dot-Product Attention
+# ---------------------------------------------------------------------------
+
+def sdpa_f32(dev, Q, K, V, scale=None, causal=False):
+    """Scaled Dot-Product Attention on the NPU.
+
+    Computes::
+
+        Attention(Q, K, V) = softmax(Q @ K^T * scale) @ V
+
+    Composed from existing NPU primitives:
+    matmul_fp16 (Q @ K^T), scalar_mul_f32 (scale), softmax_npu_f32, matmul_fp16 (attn @ V).
+
+    Supports single-head (2-D) and multi-head (3-D) inputs.
+
+    Parameters
+    ----------
+    dev : Device
+    Q : numpy float32 array, ``[seq_len, d_k]`` or ``[num_heads, seq_len, d_k]``
+    K : numpy float32 array, same shape as Q
+    V : numpy float32 array, ``[seq_len, d_v]`` or ``[num_heads, seq_len, d_v]``
+    scale : float, optional
+        Scaling factor applied to Q @ K^T.  Default ``1 / sqrt(d_k)``.
+    causal : bool
+        If True, apply causal mask (upper triangle = -inf) before softmax.
+
+    Returns
+    -------
+    numpy float32 array, same leading dims as Q, last dim = d_v
+    """
+    Q = np.asarray(Q, dtype=np.float32)
+    K = np.asarray(K, dtype=np.float32)
+    V = np.asarray(V, dtype=np.float32)
+
+    multi_head = Q.ndim == 3
+    if multi_head:
+        num_heads, seq_len, d_k = Q.shape
+        d_v = V.shape[-1]
+        outputs = np.zeros((num_heads, seq_len, d_v), dtype=np.float32)
+        for h in range(num_heads):
+            outputs[h] = sdpa_f32(dev, Q[h], K[h], V[h],
+                                  scale=scale, causal=causal)
+        return outputs
+
+    if Q.ndim != 2:
+        raise ValueError(f"Q must be 2-D or 3-D, got ndim={Q.ndim}")
+
+    seq_len, d_k = Q.shape
+    d_v = V.shape[-1]
+
+    if scale is None:
+        scale = 1.0 / np.sqrt(d_k).item()
+
+    # --- Step 1: scores = Q @ K^T  (shape [seq_len, seq_len]) ---
+    K_T = np.ascontiguousarray(K.T)  # [d_k, seq_len]
+    wbuf_K = prepare_weights_fp16(dev, K_T, d_k, seq_len)
+    try:
+        scores = matmul_f32(dev, Q, wbuf_K, seq_len)
+    finally:
+        dev.free(wbuf_K)
+
+    # --- Step 2: scores *= scale ---
+    scale_f16 = float(np.float16(scale))
+    if scale_f16 != 1.0:
+        scores = scalar_mul_f32(dev, scores, scale_f16)
+
+    # --- Step 3: causal mask (CPU, tiny) ---
+    if causal:
+        mask = np.triu(np.full((seq_len, seq_len), -np.inf, dtype=np.float32), k=1)
+        scores = scores + mask
+
+    # --- Step 4: attn_weights = softmax(scores) ---
+    attn_weights = softmax_npu_f32(dev, scores, axis=-1)
+
+    # --- Step 5: output = attn_weights @ V  (shape [seq_len, d_v]) ---
+    wbuf_V = prepare_weights_fp16(dev, V, seq_len, d_v)
+    try:
+        output = matmul_f32(dev, attn_weights, wbuf_V, d_v)
+    finally:
+        dev.free(wbuf_V)
+
+    return output

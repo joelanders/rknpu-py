@@ -45,6 +45,7 @@ from .compute import (
     tanh_f32,
     gelu_f32,
     gelu_npu_f32,
+    silu_f32,
     sigmoid_f32,
     exp_f32,
     relu_f32,
@@ -61,6 +62,7 @@ from .compute import (
     conv2d_f32_mode6,
     prepare_conv2d_weights_fp16,
     pool_f32,
+    sdpa_f32,
 )
 from .tiling import MTilingStrategy, NTilingStrategy, apply_pc_chaining, _compute_m_tile
 from .jit import CapturedJit, CPURunner, NPURunner, ExecItem
@@ -79,12 +81,14 @@ __all__ = [
     "elementwise_add_vec_f32", "elementwise_mul_vec_f32",
     "elementwise_sub_vec_f32", "elementwise_div_vec_f32",
     "scalar_mul_f32", "tanh_f32", "gelu_f32", "gelu_npu_f32",
+    "silu_f32",
     "sigmoid_f32", "exp_f32", "relu_f32", "leaky_relu_f32", "elu_f32",
     "rms_norm_f32", "layer_norm_f32",
     "softmax_f32", "softmax_npu_f32",
     "prepare_weights_fp16", "prepare_weights_bf16", "prepare_weights_int16",
     "conv2d_f32", "conv2d_f32_mode6", "prepare_conv2d_weights_fp16",
     "pool_f32",
+    "sdpa_f32",
     "CapturedJit", "CPURunner", "NPURunner", "ExecItem",
     "MTilingStrategy", "NTilingStrategy", "apply_pc_chaining", "_compute_m_tile",
 ]
