@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import itertools
 import numpy as np
 from rknpu.compute import (
-    scalar_mul_f32, tanh_f32, gelu_f32,
+    scalar_mul_f32, tanh_f32, gelu_f32, gelu_npu_f32,
     sigmoid_f32, exp_f32, relu_f32, leaky_relu_f32, elu_f32,
     softmax_f32, softmax_npu_f32,
 )
@@ -109,6 +109,29 @@ def _run_gelu(dev, name, shapes, tolerance=0.05):
         C_ref = A16.astype(np.float32) * 0.5 * (1.0 + t)
 
         if check_result("gelu", C_npu, C_ref, tolerance,
+                        f"H={H:>5}, C={C:>5}"):
+            passed += 1
+        else:
+            failed += 1
+
+    return passed, failed
+
+
+def _run_gelu_npu(dev, name, shapes, tolerance=0.05):
+    """Run all-NPU GELU sweep (sigmoid(1.702x) approximation)."""
+    print(f"\n=== GELU NPU {name} ({len(shapes)} shapes) ===")
+    passed = failed = 0
+
+    for H, C in shapes:
+        A = np.random.randn(H, C).astype(np.float32) * 2.0
+        C_npu = gelu_npu_f32(dev, A)
+
+        # Reference: x * sigmoid(1.702x)
+        A16 = A.astype(np.float16)
+        sig = 1.0 / (1.0 + np.exp(-1.702 * A16.astype(np.float32)))
+        C_ref = A16.astype(np.float32) * sig
+
+        if check_result("gelu_npu", C_npu, C_ref, tolerance,
                         f"H={H:>5}, C={C:>5}"):
             passed += 1
         else:
@@ -317,6 +340,14 @@ def run_all():
                           ("C sweep", _gen_c_sweep()),
                           ("H x C cross", _gen_h_c_cross())]:
         p, f = _run_gelu(dev, name, shapes)
+        total_p += p
+        total_f += f
+
+    # GELU NPU (all-NPU sigmoid(1.702x) path)
+    for name, shapes in [("H sweep", _gen_h_sweep()),
+                          ("C sweep", _gen_c_sweep()),
+                          ("H x C cross", _gen_h_c_cross())]:
+        p, f = _run_gelu_npu(dev, name, shapes)
         total_p += p
         total_f += f
 

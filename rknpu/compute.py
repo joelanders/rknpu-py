@@ -2391,6 +2391,134 @@ def gelu_f32(dev, A_f32):
 
 
 # ---------------------------------------------------------------------------
+# gelu_npu_f32 (all-NPU: sigmoid LUT + EW multiply)
+# ---------------------------------------------------------------------------
+
+def gelu_npu_f32(dev, A_f32):
+    """All-NPU GELU activation using sigmoid(1.702x) approximation.
+
+    Implements::
+
+        GELU(x) ≈ x × σ(1.702x)
+
+    Three NPU submissions:
+    1. Upload sigmoid LUT tables
+    2. Execute sigmoid LUT with BN pre-scale = 4416 (≈ 2596 × 1.702)
+    3. Elementwise multiply: x × sigmoid(1.702x)
+
+    Parameters
+    ----------
+    dev : Device
+    A_f32 : numpy float32 array, shape ``[H, C]``
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+
+    A = np.asarray(A_f32, dtype=np.float32)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if A.ndim != 2:
+        raise ValueError(f"A must be 1-D or 2-D, got ndim={A.ndim}")
+    H, C = A.shape
+
+    H_aligned = align_up(H, 8)
+    if H_aligned > NPU_MAX_DPU_DIM:
+        raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+    if C > NPU_MAX_EW_WIDTH:
+        raise ValueError(f"C={C}: max {NPU_MAX_EW_WIDTH}")
+    C2 = 8
+
+    buf_elems = H_aligned * C
+    buf_size = buf_elems * 2
+    regcmd_lut_size = REGCMD_COUNT_LUT_UPLOAD * 8
+    regcmd_ew_size = REGCMD_COUNT_EW * 8
+    task_size = ctypes.sizeof(RknpuTask)
+    surf_stride = C * C2 * 2
+
+    input_buf = dev.alloc(buf_size)
+    sigmoid_buf = dev.alloc(buf_size)
+    output_buf = dev.alloc(buf_size)
+    regcmd_lut_buf = dev.alloc(regcmd_lut_size)
+    regcmd_ew_buf = dev.alloc(regcmd_ew_size)
+    task_buf = dev.alloc(task_size, MEM_TASK)
+
+    try:
+        inp_fp16 = input_buf.as_np(np.float16, count=buf_elems)
+        inp_fp16[:] = 0
+
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        inp_fp16[idx] = A.astype(np.float16).ravel()
+        dev.sync_to_device(input_buf)
+
+        # --- Submit 1: LUT upload (sigmoid tables) ---
+        ops_lut = regcmd_lut_buf.as_np(np.uint64, count=REGCMD_COUNT_LUT_UPLOAD)
+        gen_lut_upload(ops_lut, SIGMOID_LE_TABLE, SIGMOID_LO_TABLE,
+                       dummy_dma=input_buf.dma_addr)
+
+        fill_lut_upload_task(task_buf, regcmd_lut_buf.dma_addr)
+        dev.sync_to_device(regcmd_lut_buf)
+        dev.sync_to_device(task_buf)
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 2: sigmoid(1.702x) via LUT ---
+        # BN pre-scale = 4416 (FP16 0x6C50) ≈ 2596 × 1.702
+        ops_ew = regcmd_ew_buf.as_np(np.uint64, count=REGCMD_COUNT_EW)
+        gen_lut_execute(
+            ops_ew,
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_dma=input_buf.dma_addr,
+            dst_dma=sigmoid_buf.dma_addr,
+            surf_stride=surf_stride,
+            bn_mul_cfg=0x6C500000,
+            ew_cfg=0x300,
+            lut_le_slope_scale=0x5A43,
+            lut_le_slope_shift=0x16,
+        )
+
+        fill_ew_task(task_buf, regcmd_ew_buf.dma_addr)
+        dev.sync_to_device(regcmd_ew_buf)
+        dev.sync_to_device(task_buf)
+        sigmoid_buf.zero(buf_size)
+        dev.sync_to_device(sigmoid_buf)
+        dev.submit(task_buf, 0x1)
+
+        # --- Submit 3: x × sigmoid(1.702x) ---
+        gen_ew_op(
+            ops_ew, 'mul',
+            cube_w=C - 1, cube_h=0, cube_c=H_aligned - 1,
+            src_a_dma=input_buf.dma_addr,
+            src_b_dma=sigmoid_buf.dma_addr,
+            dst_dma=output_buf.dma_addr,
+            surf_stride=surf_stride,
+        )
+
+        fill_ew_task(task_buf, regcmd_ew_buf.dma_addr)
+        dev.sync_to_device(regcmd_ew_buf)
+        dev.sync_to_device(task_buf)
+        output_buf.zero(buf_size)
+        dev.sync_to_device(output_buf)
+        dev.submit(task_buf, 0x1)
+
+        dev.sync_from_device(output_buf)
+        out_fp16 = output_buf.as_np(np.float16, count=buf_elems)
+        result = out_fp16[idx].reshape(H, C).astype(np.float32)
+
+        return result
+    finally:
+        dev.free(input_buf)
+        dev.free(sigmoid_buf)
+        dev.free(output_buf)
+        dev.free(regcmd_lut_buf)
+        dev.free(regcmd_ew_buf)
+        dev.free(task_buf)
+
+
+# ---------------------------------------------------------------------------
 # sigmoid_f32 (NPU LUT-based activation)
 # ---------------------------------------------------------------------------
 
@@ -2659,6 +2787,67 @@ def elu_f32(A_f32, alpha=1.0):
         A16,
         alpha16 * (np.exp(A16.astype(np.float32)).astype(np.float16) - np.float16(1))
     ).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# rms_norm_f32 / layer_norm_f32 (CPU)
+# ---------------------------------------------------------------------------
+
+def rms_norm_f32(A_f32, gamma_f32, eps=1e-6):
+    """RMSNorm at FP32 precision (CPU).
+
+    Computes::
+
+        RMSNorm(x) = x / sqrt(mean(x^2) + eps) * gamma
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array, shape ``[H, C]``
+    gamma_f32 : numpy float32 array, shape ``[C]``
+        Per-channel scale weights.
+    eps : float
+        Small constant for numerical stability. Default 1e-6.
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    gamma = np.asarray(gamma_f32, dtype=np.float32)
+    rms = np.sqrt(np.mean(A * A, axis=-1, keepdims=True) + eps)
+    return (A / rms) * gamma
+
+
+def layer_norm_f32(A_f32, gamma_f32=None, beta_f32=None, eps=1e-5):
+    """LayerNorm at FP32 precision (CPU).
+
+    Computes::
+
+        LayerNorm(x) = (x - mean) / sqrt(var + eps) * gamma + beta
+
+    Parameters
+    ----------
+    A_f32 : numpy float32 array, shape ``[H, C]``
+    gamma_f32 : numpy float32 array, shape ``[C]``, optional
+        Per-channel scale. If None, no scaling applied.
+    beta_f32 : numpy float32 array, shape ``[C]``, optional
+        Per-channel bias. If None, no bias applied.
+    eps : float
+        Small constant for numerical stability. Default 1e-5.
+
+    Returns
+    -------
+    numpy float32 array, shape ``[H, C]``
+    """
+    A = np.asarray(A_f32, dtype=np.float32)
+    mean = np.mean(A, axis=-1, keepdims=True)
+    var = np.var(A, axis=-1, keepdims=True)
+    x_norm = (A - mean) / np.sqrt(var + eps)
+    if gamma_f32 is not None:
+        x_norm = x_norm * np.asarray(gamma_f32, dtype=np.float32)
+    if beta_f32 is not None:
+        x_norm = x_norm + np.asarray(beta_f32, dtype=np.float32)
+    return x_norm
 
 
 # ---------------------------------------------------------------------------
