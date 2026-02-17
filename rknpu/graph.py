@@ -136,6 +136,28 @@ class SubmitBatch:
 
     Cross-type PC chaining (CNA+DPU ↔ EW) is handled uniformly: the PC
     tail at ``ops[regcfg_amount]`` is the same for all task types.
+
+    **WDMA/RDMA hazard — EW → EW with shared buffers:**
+
+    PC chaining two EW (DPU+DPU_RDMA) tasks where the first task's WDMA
+    writes to a buffer that the second task's RDMA reads from causes
+    sporadic data corruption (typically 2-4 values per run).  The DPU's
+    WDMA write buffer is not guaranteed to be flushed to DRAM before the
+    next task's RDMA reads from the same address.  CNA+DPU → EW chains
+    do NOT have this problem because the CNA pipeline provides enough
+    latency for the preceding WDMA to commit.
+
+    Confirmed experimentally: inserting a CNA+DPU noop or an EW noop
+    barrier between the two EW tasks does NOT fix the issue — the WDMA
+    and RDMA engines have no coherency between them.
+
+    Safe chains:   CNA+DPU → EW,  CNA+DPU → CNA+DPU,  LUT_upload → EW
+    Unsafe chains: EW → EW when the second reads a buffer the first wrote
+
+    In practice this means callers must not enqueue two consecutive
+    ``add_ew()`` tasks that share an intermediate buffer without a
+    ``flush()`` in between.  (See also ``linear_npu_f32`` in compute.py
+    which submits EW add tasks individually for the same reason.)
     """
 
     __slots__ = ('_dev', '_pool', '_tasks', '_bufs_to_sync',

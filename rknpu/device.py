@@ -29,6 +29,14 @@ MEM_DEFAULT = MEM_NON_CONTIGUOUS | MEM_CACHEABLE | MEM_UNKNOWN_BIT10
 MEM_TASK = MEM_DEFAULT | MEM_KERNEL_MAPPING
 
 # ---------------------------------------------------------------------------
+# IOMMU address limit
+# ---------------------------------------------------------------------------
+# The RK3588 NPU IOMMU does not map IOVAs at or above this address.
+# DMA accesses to unmapped IOVAs cause the NPU to hang with a timeout.
+# Discovered empirically: the last mapped 4KB page ends at 0xFFF3F000.
+IOVA_LIMIT = 0xFFF3F000
+
+# ---------------------------------------------------------------------------
 # Sync direction flags
 # ---------------------------------------------------------------------------
 
@@ -387,6 +395,27 @@ class Device:
             debug.log_alloc(buf)
             return buf
 
+        alloc_size = size
+        buf = self._alloc_raw(alloc_size, flags)
+
+        # If the buffer's usable range exceeds the IOMMU limit, pad the
+        # allocation so the kernel places it at a lower IOVA base.
+        if buf.dma_addr + size > IOVA_LIMIT:
+            padding = (buf.dma_addr + size) - IOVA_LIMIT
+            padding = (padding + 0xFFF) & ~0xFFF  # round up to page
+            self.free(buf)
+            alloc_size = size + padding
+            buf = self._alloc_raw(alloc_size, flags)
+            if buf.dma_addr + size > IOVA_LIMIT:
+                self.free(buf)
+                raise MemoryError(
+                    f"no IOVA below 0x{IOVA_LIMIT:x} for {size} bytes")
+
+        debug.log_alloc(buf)
+        return buf
+
+    def _alloc_raw(self, size, flags):
+        """Low-level DMA buffer allocation (no IOVA limit check)."""
         # Step 1: create kernel DMA memory.
         mc = _RknpuMemCreate(flags=flags, size=size)
         try:
@@ -418,15 +447,13 @@ class Device:
             self._destroy_handle(handle, obj_addr)
             raise RuntimeError(f"mmap failed: {exc}") from exc
 
-        buf = Buffer(
+        return Buffer(
             handle=handle,
             obj_addr=obj_addr,
             dma_addr=dma_addr,
             size=size,
             mapped=mapped,
         )
-        debug.log_alloc(buf)
-        return buf
 
     def free(self, buf):
         """Free a DMA buffer."""
@@ -518,7 +545,13 @@ class Device:
             sub.subcore_task[i].task_number = 0
 
         # Assign tasks to cores.
+        #
+        # The kernel driver (rknpu_job.c) uses different subcore_task indices
+        # depending on how many cores are active (use_core_num):
+        #   1 or 2 cores: subcore_task[core_index]        (indices 0..1)
+        #   3 cores:      subcore_task[core_index + 2]    (indices 2..4)
         if core_mask in (1, 2, 4):
+            # Single core: use_core_num=1, driver reads subcore_task[core_idx]
             core_idx = {1: 0, 2: 1, 4: 2}[core_mask]
             sub.subcore_task[core_idx].task_start = task_start
             sub.subcore_task[core_idx].task_number = num_tasks
@@ -528,11 +561,14 @@ class Device:
             count = len(active)
             per_core = num_tasks // count
             remainder = num_tasks % count
+            # Kernel quirk: for 3-core mode the driver reads
+            # subcore_task[core_index + 2], so we must write to indices 2..4.
+            idx_offset = 2 if count == 3 else 0
             offset = task_start
             for i, core_idx in enumerate(active):
                 n = per_core + (1 if i < remainder else 0)
-                sub.subcore_task[core_idx].task_start = offset
-                sub.subcore_task[core_idx].task_number = n
+                sub.subcore_task[core_idx + idx_offset].task_start = offset
+                sub.subcore_task[core_idx + idx_offset].task_number = n
                 offset += n
 
         # Log before submitting

@@ -2381,7 +2381,8 @@ def gelu_npu_f32(dev, A_f32):
 
         GELU(x) ≈ x × σ(1.702x)
 
-    Three NPU submissions:
+    Three separate NPU submissions (not PC-chained — see SubmitBatch
+    docstring in graph.py for the EW→EW WDMA/RDMA hazard):
     1. Upload sigmoid LUT tables
     2. Execute sigmoid LUT with BN pre-scale = 4416 (≈ 2596 × 1.702)
     3. Elementwise multiply: x × sigmoid(1.702x)
