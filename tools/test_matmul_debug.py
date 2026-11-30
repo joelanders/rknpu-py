@@ -8,7 +8,7 @@ import numpy as np
 # Enable debug logging BEFORE importing rknpu
 os.environ['RKNPU_DEBUG'] = '1'
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from rknpu import Device, matmul_f32, prepare_weights_fp16
 

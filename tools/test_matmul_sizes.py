@@ -9,7 +9,7 @@ import numpy as np
 os.environ['RKNPU_DRY_RUN'] = '1'
 os.environ['RKNPU_DEBUG'] = '1'
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from rknpu import Device, matmul_f32, prepare_weights_fp16
 from rknpu.regcmd import NPU_MAX_N_PER_SUBMIT
